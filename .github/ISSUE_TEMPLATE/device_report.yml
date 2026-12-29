@@ -1,0 +1,40 @@
+name: Device Compatibility Report
+description: Share `badomen probe` results for your HP OMEN or Victus laptop
+title: "[Device]: "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Run `badomen.exe probe` in an Administrator terminal and paste the results below to help expand verified OMEN & Victus hardware support.
+  - type: input
+    id: model
+    attributes:
+      label: Laptop Model & Year
+      placeholder: e.g. HP Victus 16-r0xxx (2024)
+    validations:
+      required: true
+  - type: checkboxes
+    id: features
+    attributes:
+      label: Working Features
+      options:
+        - label: Thermal Profiles (Eco / Balanced / Performance / Unleashed)
+        - label: Live Fan RPM & Manual / Custom Fan Curve
+        - label: GPU MUX Switcher & GPU Power (cTGP / PPAB)
+        - label: Keyboard Lighting (WMI 4-Zone / 1-Zone or USB HID LampArray)
+        - label: BIOS Hotkeys (OMEN Key / Fn+P / Fn+F4)
+        - label: CPU Temp (ACPI Thermal Zone) & NVML GPU Telemetry
+        - label: BIOS CPU Power Sliders / CleanCreek Reverse-Fan
+  - type: textarea
+    id: probe
+    attributes:
+      label: Output of `badomen probe`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes or Quirks
+      description: Anything that failed, behaved unexpectedly, or needed a workaround.

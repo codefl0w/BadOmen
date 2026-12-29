@@ -1,0 +1,145 @@
+name: Release BadOmen
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+      - 'V*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Windows x64 Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync version from git tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $rawTag = $env:GITHUB_REF_NAME
+          $verNoV = $rawTag.TrimStart('v', 'V')
+          $displayVer = "v$verNoV"
+
+          if ($verNoV -match '^(\d+)\.(\d+)\.(\d+)') {
+            $maj = $Matches[1]
+            $min = $Matches[2]
+            $pat = $Matches[3]
+          } else {
+            $maj = '0'; $min = '1'; $pat = '0'
+          }
+
+          $verHeader = Get-Content -Path 'src/version.h' -Raw -Encoding UTF8
+          $verHeader = [regex]::Replace(
+            $verHeader,
+            'kAppVersion\s*=\s*L"[^"]*"',
+            "kAppVersion = L`"$displayVer`""
+          )
+          Set-Content -Path 'src/version.h' -Value $verHeader -Encoding UTF8 -NoNewline
+
+          $rc = Get-Content -Path 'res/badomen.rc' -Raw -Encoding UTF8
+          $rc = [regex]::Replace($rc, '(?m)^(\s*FILEVERSION\s+)\d+,\d+,\d+,\d+', "`${1}$maj,$min,$pat,0")
+          $rc = [regex]::Replace($rc, '(?m)^(\s*PRODUCTVERSION\s+)\d+,\d+,\d+,\d+', "`${1}$maj,$min,$pat,0")
+          $rc = [regex]::Replace($rc, '("FileVersion",\s*)"[^"]*"', "`${1}`"$maj.$min.$pat.0\0`"")
+          $rc = [regex]::Replace($rc, '("ProductVersion",\s*)"[^"]*"', "`${1}`"$displayVer\0`"")
+          Set-Content -Path 'res/badomen.rc' -Value $rc -Encoding UTF8 -NoNewline
+
+          Write-Host "Synced release metadata to $displayVer ($maj.$min.$pat.0)"
+
+      - name: Build standalone x64 executables
+        shell: cmd
+        run: build.bat
+
+      - name: Run unit tests and smoke test CLI
+        shell: pwsh
+        run: |
+          .\build\badomen_tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\badomen.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\badomen.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package release zip, standalone binaries, and SHA256SUMS
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $tag = 'v' + $env:GITHUB_REF_NAME.TrimStart('v', 'V')
+          } else {
+            $vh = Get-Content -Path 'src/version.h' -Raw -Encoding UTF8
+            $m = [regex]::Match($vh, 'kAppVersion\s*=\s*L"([^"]+)"')
+            $base = if ($m.Success) { $m.Groups[1].Value } else { 'v0.0.0' }
+            $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+            $tag = "${base}-${shortSha}"
+          }
+
+          $stage = Join-Path $PWD 'stage'
+          $dist  = Join-Path $PWD 'dist'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          New-Item -ItemType Directory -Path $dist  -Force | Out-Null
+
+          Copy-Item 'build/badomen-gui.exe' $stage
+          Copy-Item 'build/badomen.exe'     $stage
+          Copy-Item 'README.md'             $stage
+          Copy-Item 'LICENSE'               $stage
+
+          $zipName = "BadOmen_${tag}_Windows_x64.zip"
+          $guiName = "badomen-gui_${tag}_Windows_x64.exe"
+          $cliName = "badomen_${tag}_Windows_x64.exe"
+
+          Compress-Archive -Path "$stage/*" -DestinationPath (Join-Path $dist $zipName) -CompressionLevel Optimal
+          Copy-Item 'build/badomen-gui.exe' (Join-Path $dist $guiName)
+          Copy-Item 'build/badomen.exe'     (Join-Path $dist $cliName)
+
+          $hashLines = @()
+          foreach ($f in @($zipName, $guiName, $cliName)) {
+            $h = (Get-FileHash -Path (Join-Path $dist $f) -Algorithm SHA256).Hash.ToLowerInvariant()
+            $hashLines += "$h  $f"
+          }
+          Set-Content -Path (Join-Path $dist 'SHA256SUMS.txt') -Value ($hashLines -join "`n") -Encoding ASCII
+
+          Get-ChildItem $dist | Select-Object Name, Length | Format-Table -AutoSize
+          Get-Content (Join-Path $dist 'SHA256SUMS.txt')
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BadOmen_Windows_x64
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/V')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: BadOmen_Windows_x64
+          path: dist
+
+      - name: Detect prerelease tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.prerelease }}

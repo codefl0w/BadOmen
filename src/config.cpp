@@ -1,3 +1,8 @@
+// Within a thousand blurry memories, yours are the only thing that shines bright
+// Your eyes will forever be my guide and compass
+// And your voice forever my lullaby
+// What takes me home
+
 #include "config.h"
 
 #ifndef WIN32_LEAN_AND_MEAN

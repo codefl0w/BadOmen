@@ -7,6 +7,9 @@
 #include "../src/version.h"
 #include "../src/wmi_bios.h"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <iostream>
 #include <vector>

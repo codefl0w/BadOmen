@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (Windows x64 MSVC)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build via build.bat (/W4 /O2 /std:c++20)
+        shell: cmd
+        run: build.bat
+
+      - name: Run protocol & unit tests (build.bat)
+        shell: pwsh
+        run: |
+          .\build\badomen_tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test CLI binary
+        shell: pwsh
+        run: |
+          .\build\badomen.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\badomen.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path .\build\badomen-gui.exe)) {
+            throw "badomen-gui.exe was not produced"
+          }
+
+      - name: Verify CMake Release build
+        shell: pwsh
+        run: |
+          cmake -B build-cmake -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-cmake --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build-cmake\Release\badomen_tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

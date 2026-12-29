@@ -1,3 +1,11 @@
+// As will this code, my love for you will outlive me
+// Until then, I'll be right where you need me to be
+// Whenever and whenever
+// If ever
+// Ever again
+// Live again
+// Love again
+
 #include "rgb_anim.h"
 
 #include <algorithm>

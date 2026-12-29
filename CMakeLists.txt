@@ -21,7 +21,7 @@ target_compile_definitions(badomen_core PUBLIC UNICODE _UNICODE NOMINMAX)
 target_link_libraries(badomen_core PUBLIC wbemuuid ole32 oleaut32 advapi32 user32 hid setupapi shell32)
 
 if(MSVC)
-    target_compile_options(badomen_core PUBLIC /utf-8 /W4 /EHsc /O2)
+    target_compile_options(badomen_core PUBLIC $<$<COMPILE_LANGUAGE:CXX>:/utf-8 /W4 /EHsc>)
 endif()
 
 add_executable(badomen src/cli_main.cpp res/badomen.rc)

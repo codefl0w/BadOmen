@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a bug, crash, or BIOS control issue in BadOmen
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please include your laptop model and `badomen probe` output if the issue involves fans, thermal profiles, GPU MUX, or keyboard lighting.
+  - type: input
+    id: model
+    attributes:
+      label: Laptop Model & BIOS Version
+      placeholder: e.g. HP OMEN 16-ap0xxx / Board 8E35 / BIOS F.13
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: BadOmen Version & Build ID
+      placeholder: e.g. v0.1.0 (Build 1108261229) - see About tab or `badomen --version`
+    validations:
+      required: true
+  - type: dropdown
+    id: privilege
+    attributes:
+      label: Privilege Level
+      options:
+        - Administrator (Elevated)
+        - Standard User (Non-Admin)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and steps to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: probe
+    attributes:
+      label: Output of `badomen probe` (optional, run as Admin)
+      description: Helps identify motherboard-specific BIOS WMI capabilities.
+      render: text

@@ -1,5 +1,8 @@
 # Build outputs
 build/
+build-cmake/
+dist/
+stage/
 out/
 *.exe
 *.obj
@@ -25,3 +28,4 @@ cmake_install.cmake
 *.ini
 *.log
 *.png
+!assets/*.png

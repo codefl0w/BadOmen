@@ -468,3 +468,4 @@ bool RestoreOfficialOmenHub(std::wstring& err) {
 }
 
 }  // namespace badomen
+
