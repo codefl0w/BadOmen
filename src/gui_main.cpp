@@ -463,7 +463,24 @@ void ShowFromTray(AppState& st) {
     st.ui_visible.store(true, std::memory_order_relaxed);
     if (IsIconic(st.hwnd)) ShowWindow(st.hwnd, SW_RESTORE);
     else ShowWindow(st.hwnd, SW_SHOW);
-    SetForegroundWindow(st.hwnd);
+
+    HWND fg = GetForegroundWindow();
+    if (fg && fg != st.hwnd) {
+        DWORD fg_tid = GetWindowThreadProcessId(fg, nullptr);
+        DWORD cur_tid = GetCurrentThreadId();
+        if (fg_tid != cur_tid) {
+            AttachThreadInput(fg_tid, cur_tid, TRUE);
+            BringWindowToTop(st.hwnd);
+            SetForegroundWindow(st.hwnd);
+            AttachThreadInput(fg_tid, cur_tid, FALSE);
+        } else {
+            BringWindowToTop(st.hwnd);
+            SetForegroundWindow(st.hwnd);
+        }
+    } else {
+        BringWindowToTop(st.hwnd);
+        SetForegroundWindow(st.hwnd);
+    }
     RequestRepaint(st);
 }
 
@@ -3720,8 +3737,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 uint32_t eid = static_cast<uint32_t>(wp);
                 uint32_t edata = static_cast<uint32_t>(lp);
                 if (eid == bios_event::kEventHotkey && edata == bios_event::kDataOmenKey) {
-                    ShowFromTray(*st);
-                    SetUiStatusLocal(*st, L"OMEN Key pressed.");
+                    if (IsWindowVisible(hwnd) && !IsIconic(hwnd) && GetForegroundWindow() == hwnd) {
+                        HideToTray(*st);
+                    } else {
+                        ShowFromTray(*st);
+                        SetUiStatusLocal(*st, L"OMEN Key pressed.");
+                    }
                 } else if (eid == bios_event::kEventPerfHotkeyFnP && edata == bios_event::kDataPerfHotkeyFnP) {
                     TriggerFnPOsd(*st);
                 } else if (eid == bios_event::kEventBacklightFnF4) {
