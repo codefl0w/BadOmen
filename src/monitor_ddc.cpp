@@ -45,6 +45,13 @@ struct Dxva2Api {
     FnSetContrast set_contrast = nullptr;
     bool loaded = false;
 
+    ~Dxva2Api() {
+        if (dll) {
+            FreeLibrary(dll);
+            dll = nullptr;
+        }
+    }
+
     bool EnsureLoaded() {
         if (loaded) return dll != nullptr;
         loaded = true;

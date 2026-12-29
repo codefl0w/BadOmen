@@ -24,10 +24,10 @@ if(MSVC)
     target_compile_options(badomen_core PUBLIC /utf-8 /W4 /EHsc /O2)
 endif()
 
-add_executable(badomen src/cli_main.cpp)
+add_executable(badomen src/cli_main.cpp res/badomen.rc)
 target_link_libraries(badomen PRIVATE badomen_core)
 
-add_executable(badomen-gui WIN32 src/d2d_ui.cpp src/gui_main.cpp)
+add_executable(badomen-gui WIN32 src/d2d_ui.cpp src/gui_main.cpp res/badomen.rc)
 target_link_libraries(badomen-gui PRIVATE badomen_core gdi32 gdiplus comdlg32 dwmapi psapi)
 
 add_executable(badomen_tests tests/test_protocol.cpp)

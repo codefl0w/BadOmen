@@ -22,6 +22,7 @@ struct AppConfig {
     }}};
     bool backlight_on = true;
     uint8_t backlight_brightness = 100;
+    bool backlight_idle_off = false;
     ThermalProfile thermal_profile = ThermalProfile::Balanced;
     bool sync_win_power = true;
     bool close_to_tray = true;

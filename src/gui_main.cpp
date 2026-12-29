@@ -135,6 +135,7 @@ enum HitId : int {
     ID_SWATCH_ZONE_BASE = 310,  // 310..313
     ID_TOGGLE_BACKLIGHT = 320,
     ID_SLIDER_BRIGHT = 321,
+    ID_TOGGLE_IDLE_BL = 322,
     ID_ANIM_BASE = 330,         // 330..338
     ID_SLIDER_SPEED = 340,
     ID_BTN_REVERSE = 341,
@@ -217,6 +218,8 @@ enum class HwCmdKind {
     UpdateFanCurve,
     UpdateAutomationConfig,
     PowerSourceChanged,
+    SystemResumed,
+    DisplayChanged,
     NotifyUserHz,
     ApplyBiosPowerLimits,
     ResetBiosPowerLimits,
@@ -230,6 +233,7 @@ enum class HwCmdKind {
     SetStaticColors,
     SetBacklight,
     SetBrightness,
+    SetIdleBacklight,
     SetAnimEffect,
     UpdateAnimParams,
     ApplyGpuMode,
@@ -734,8 +738,6 @@ void HardwareWorkerMain(AppState* st) {
         QuerySystemInfo(local.sys_info, err);
         QueryPrimaryDisplayMode(local.disp_info);
         GetWinPowerOverlay(local.win_power);
-        local.autostart_enabled = IsAutoStartTaskInstalled();
-        local.hub_status = QueryOfficialHubStatus();
 
         hid_devs = EnumerateHidLightingDevices();
         local.hid_dev_count = hid_devs.size();
@@ -803,6 +805,12 @@ void HardwareWorkerMain(AppState* st) {
             std::lock_guard<std::mutex> lk(st->snap_mtx);
             st->shared_anim_frame = local.zone_colors;
         }
+        SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+        publish(true);
+
+        // Defer slower schtasks.exe subprocess queries until after initial UI telemetry is live.
+        local.autostart_enabled = IsAutoStartTaskInstalled();
+        local.hub_status = QueryOfficialHubStatus();
         SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
         publish(true);
     };
@@ -1075,6 +1083,40 @@ void HardwareWorkerMain(AppState* st) {
                     dirty_snap = true;
                     break;
 
+                case HwCmdKind::SystemResumed:
+                    // Re-sync EC/BIOS states that HP firmware resets across Modern Standby / Sleep.
+                    local.tel = PollSystemTelemetry(cpu_sampler, nvml);
+                    QueryPrimaryDisplayMode(local.disp_info);
+                    has_last_hw_frame = false;
+                    curve_last_lvls.clear();
+                    if (local.bios_ready) {
+                        OmenHardware hw(bios);
+                        if (anim_cfg.effect == RgbEffect::Static && local.caps.wmi_rgb_zone_count > 0) {
+                            hw.WriteFourZoneColorsCached(cached_rgb_buf, local.zone_colors, err);
+                            if (local.caps.wmi_backlight_supported) {
+                                hw.SetBacklight(local.backlight.enabled, local.backlight.brightness, err);
+                            }
+                        }
+                        if (local.fan_curve_active) {
+                            curve_ctrl.Reset();
+                            step_fan_curve(true);
+                        } else if (local.manual_fan_active && !manual_fan_levels.empty()) {
+                            hw.SetFanLevels(manual_fan_levels, err);
+                            next_fan_keepalive = clock::now() + std::chrono::seconds(25);
+                        }
+                    }
+                    run_automation(true);
+                    dirty_snap = true;
+                    break;
+
+                case HwCmdKind::DisplayChanged:
+                    QueryPrimaryDisplayMode(local.disp_info);
+                    if (local.monitors_scanned) {
+                        local.external_monitors = EnumerateExternalMonitors();
+                    }
+                    dirty_snap = true;
+                    break;
+
                 case HwCmdKind::NotifyUserHz:
                     QueryPrimaryDisplayMode(local.disp_info);
                     auto_engine.NotifyUserHz(cmd.u32_val, local.tel.on_ac_power);
@@ -1289,6 +1331,19 @@ void HardwareWorkerMain(AppState* st) {
                     dirty_snap = true;
                     break;
                 }
+
+                case HwCmdKind::SetIdleBacklight:
+                    if (local.bios_ready) {
+                        OmenHardware hw(bios);
+                        if (hw.SetIdleBacklight(cmd.flag, err)) {
+                            local.status_msg = cmd.flag ? L"BIOS keyboard idle auto-off enabled."
+                                                        : L"BIOS keyboard idle auto-off disabled.";
+                        } else {
+                            local.status_msg = L"Idle auto-off failed: " + err;
+                        }
+                        dirty_snap = true;
+                    }
+                    break;
 
                 case HwCmdKind::SetAnimEffect:
                     anim_cfg.speed = cmd.value;
@@ -2819,8 +2874,18 @@ void RenderPageLighting(AppState& st, float x0, float x1) {
     else if (u.has_hid_lamp) kb_badge = L"USB HID LampArray";
     else kb_badge = L"Preview Mode";
 
-    c.DrawTextStr(kb_badge + L"   \u2022   Backlight",
-                  MakeRect(x0 + 200.0f, c1.top + 10.0f, x1 - 66.0f, c1.top + 28.0f),
+    c.DrawTextStr(kb_badge,
+                  MakeRect(x0 + 215.0f, c1.top + 10.0f, x1 - 246.0f, c1.top + 28.0f),
+                  FontRole::Small, palette::Hex(palette::kTextDim), TextAlign::Trailing);
+    c.DrawTextStr(L"Idle Off",
+                  MakeRect(x1 - 242.0f, c1.top + 10.0f, x1 - 178.0f, c1.top + 28.0f),
+                  FontRole::Small, palette::Hex(u.bios_ready ? palette::kTextMuted : palette::kTextDim),
+                  TextAlign::Trailing);
+    c.DrawToggle(ID_TOGGLE_IDLE_BL,
+                 MakeRect(x1 - 172.0f, c1.top + 10.0f, x1 - 130.0f, c1.top + 30.0f),
+                 st.cfg.backlight_idle_off, st.hovered_id == ID_TOGGLE_IDLE_BL, u.bios_ready);
+    c.DrawTextStr(L"Backlight",
+                  MakeRect(x1 - 126.0f, c1.top + 10.0f, x1 - 64.0f, c1.top + 28.0f),
                   FontRole::Small, palette::Hex(palette::kTextMuted), TextAlign::Trailing);
     c.DrawToggle(ID_TOGGLE_BACKLIGHT,
                  MakeRect(x1 - 58.0f, c1.top + 10.0f, x1 - 16.0f, c1.top + 30.0f),
@@ -3752,6 +3817,10 @@ void RenderFrame(AppState& st, HDC paint_dc) {
     }
 
     std::wstring hw_hdr = st.ui.sys_info.model;
+    if (st.active_page == 1 || st.active_page == 5) {
+        const std::wstring prefix = L"OMEN Gaming Laptop ";
+        if (hw_hdr.rfind(prefix, 0) == 0) hw_hdr = L"OMEN " + hw_hdr.substr(prefix.size());
+    }
     if (!st.ui.sys_info.baseboard_product.empty()) hw_hdr += L"  \u2022  Board " + st.ui.sys_info.baseboard_product;
     if (!st.ui.sys_info.bios_version.empty()) hw_hdr += L"  \u2022  BIOS " + st.ui.sys_info.bios_version;
     st.canvas.DrawTextStr(hw_hdr, MakeRect(hdr_x0, 18.0f, x1, 48.0f),
@@ -4022,6 +4091,16 @@ void HandleClick(AppState& st, int id, float dip_x, float dip_y) {
         HwCmd c{};
         c.kind = HwCmdKind::SetBacklight;
         c.flag = st.ui.backlight.enabled;
+        EnqueueCmd(st, std::move(c), true);
+        return;
+    }
+    if (id == ID_TOGGLE_IDLE_BL) {
+        st.cfg.backlight_idle_off = !st.cfg.backlight_idle_off;
+        PersistConfig(st);
+        RequestRepaint(st);
+        HwCmd c{};
+        c.kind = HwCmdKind::SetIdleBacklight;
+        c.flag = st.cfg.backlight_idle_off;
         EnqueueCmd(st, std::move(c), true);
         return;
     }
@@ -4440,10 +4519,34 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_POWERBROADCAST: {
-            if (st && wp == PBT_APMPOWERSTATUSCHANGE) {
-                EnqueueCmd(*st, {HwCmdKind::PowerSourceChanged}, true);
+            if (st) {
+                if (wp == PBT_APMPOWERSTATUSCHANGE) {
+                    EnqueueCmd(*st, {HwCmdKind::PowerSourceChanged}, true);
+                } else if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+                    EnqueueCmd(*st, {HwCmdKind::SystemResumed}, true);
+                }
             }
             return TRUE;
+        }
+
+        case WM_DISPLAYCHANGE: {
+            if (st) {
+                EnqueueCmd(*st, {HwCmdKind::DisplayChanged}, true);
+                if (st->cfg.vitals_hud_enabled) UpdateVitalsHud(*st);
+            }
+            return 0;
+        }
+
+        case WM_KEYDOWN: {
+            if (st && wp == VK_ESCAPE) {
+                if (st->osd_visible) {
+                    CloseOsd(*st);
+                } else if (st->cfg.close_to_tray) {
+                    HideToTray(*st);
+                }
+                return 0;
+            }
+            break;
         }
 
         case WM_TIMER: {
@@ -4455,6 +4558,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (st) {
                 uint8_t saved_fan_pct = st->ui.manual_fan_pct;
                 uint8_t saved_bright = st->ui.backlight.brightness;
+                int mon_sel = st->selected_mon_idx;
+                uint32_t saved_mon_b = 0;
+                uint32_t saved_mon_c = 0;
+                bool has_saved_mon = (mon_sel >= 0 && static_cast<size_t>(mon_sel) < st->ui.external_monitors.size());
+                if (has_saved_mon) {
+                    saved_mon_b = st->ui.external_monitors[static_cast<size_t>(mon_sel)].brightness;
+                    saved_mon_c = st->ui.external_monitors[static_cast<size_t>(mon_sel)].contrast;
+                }
                 {
                     std::lock_guard<std::mutex> lk(st->snap_mtx);
                     st->ui = st->shared_snap;
@@ -4468,6 +4579,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 // Preserve live slider thumb position if user is actively dragging it
                 if (st->dragging_slider_id == ID_SLIDER_FAN) st->ui.manual_fan_pct = saved_fan_pct;
                 if (st->dragging_slider_id == ID_SLIDER_BRIGHT) st->ui.backlight.brightness = saved_bright;
+                if (has_saved_mon && static_cast<size_t>(mon_sel) < st->ui.external_monitors.size()) {
+                    if (st->dragging_slider_id == ID_SLIDER_MON_BRIGHT) {
+                        st->ui.external_monitors[static_cast<size_t>(mon_sel)].brightness = saved_mon_b;
+                    }
+                    if (st->dragging_slider_id == ID_SLIDER_MON_CONTRAST) {
+                        st->ui.external_monitors[static_cast<size_t>(mon_sel)].contrast = saved_mon_c;
+                    }
+                }
                 if (!st->gpu_selection_initialized && st->ui.current_gpu_mode != GpuMode::Unknown) {
                     st->selected_gpu_mode = st->ui.current_gpu_mode;
                     st->gpu_selection_initialized = true;
@@ -4546,8 +4665,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_TRAYICON: {
             if (st) {
-                if (lp == WM_LBUTTONDBLCLK || lp == WM_LBUTTONUP) {
-                    ShowFromTray(*st);
+                if (lp == WM_LBUTTONUP) {
+                    if (IsWindowVisible(hwnd) && !IsIconic(hwnd) && GetForegroundWindow() == hwnd) {
+                        HideToTray(*st);
+                    } else {
+                        ShowFromTray(*st);
+                    }
                 } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
                     ShowTrayContextMenu(*st);
                 }
@@ -4652,7 +4775,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     state->anim_cfg.effect = state->config_loaded ? state->cfg.rgb_effect : RgbEffect::Static;
     state->anim_cfg.speed = state->cfg.rgb_speed;
     state->anim_cfg.reverse = state->cfg.rgb_reverse;
-    state->app_icon = CreateBadOmenTrayIcon();
+    state->app_icon = static_cast<HICON>(LoadImageW(hinst, MAKEINTRESOURCEW(101), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+    if (!state->app_icon) state->app_icon = CreateBadOmenTrayIcon();
 
     if (!state->canvas.Initialize()) {
         MessageBoxW(nullptr, L"Failed to initialize GDI+ UI renderer.", L"BadOmen", MB_ICONERROR);

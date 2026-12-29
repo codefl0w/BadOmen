@@ -64,6 +64,7 @@ bool LoadAppConfig(AppConfig& out) {
     out.backlight_on = GetPrivateProfileIntW(L"Lighting", L"BacklightOn", 1, path.c_str()) != 0;
     out.backlight_brightness = static_cast<uint8_t>(std::clamp<UINT>(
         GetPrivateProfileIntW(L"Lighting", L"Brightness", 100, path.c_str()), 0u, 100u));
+    out.backlight_idle_off = GetPrivateProfileIntW(L"Lighting", L"IdleAutoOff", 0, path.c_str()) != 0;
 
     const wchar_t* keys[4] = {L"Zone0", L"Zone1", L"Zone2", L"Zone3"};
     for (int i = 0; i < 4; ++i) {
@@ -152,6 +153,7 @@ bool SaveAppConfig(const AppConfig& cfg) {
     write_int(L"Lighting", L"Reverse", cfg.rgb_reverse ? 1 : 0);
     write_int(L"Lighting", L"BacklightOn", cfg.backlight_on ? 1 : 0);
     write_int(L"Lighting", L"Brightness", cfg.backlight_brightness);
+    write_int(L"Lighting", L"IdleAutoOff", cfg.backlight_idle_off ? 1 : 0);
 
     const wchar_t* keys[4] = {L"Zone0", L"Zone1", L"Zone2", L"Zone3"};
     for (int i = 0; i < 4; ++i) {
