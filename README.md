@@ -31,6 +31,8 @@ Rather than hardcoding a single laptop model, BadOmen discovers capabilities at 
 
 ## Verified HP OMEN / Victus BIOS WMI Protocol (`root\wmi` -> `hpqBIntM`)
 
+> **Full Reverse-Engineered API Specification**: See [docs/README.md](docs/README.md) for the complete standalone reference covering the [WMI transport](docs/wmi-transport.md), [all BIOS WMI commands](docs/bios-commands.md), [WMI & USB HID LampArray lighting](docs/lighting.md), [BIOS hotkey events & official Hub control](docs/events-and-hub.md), and [driverless OS/GPU/DDC-CI APIs](docs/system-apis.md).
+
 Input class: `hpqBDataIn` (`Sign = "SECU"`, `Command`, `CommandType`, `Size` in `{0, 4, 128, 1024, 4096}`, `hpqBData`).  
 Methods: `hpqBIOSInt0`, `hpqBIOSInt4`, `hpqBIOSInt128`, `hpqBIOSInt1024`, `hpqBIOSInt4096`. `OutData.rwReturnCode == 0` means success.
 
