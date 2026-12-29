@@ -149,7 +149,7 @@ public:
         int id,
         const UiRect& r,
         const std::wstring& label,
-        int icon_kind,  // 0=dashboard, 1=fan, 2=keyboard, 3=device, 4=gpu, 5=settings, 6=automation
+        int icon_kind,  // 0=dashboard, 1=fan, 2=keyboard, 3=device, 4=gpu, 5=settings, 6=automation, 7=about
         bool active,
         bool hovered);
 

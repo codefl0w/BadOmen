@@ -1,3 +1,15 @@
+// Love and be loved
+// Smile and make others smile
+// Laugh and make others laugh
+// Let yourself live, be not stuck on the past
+// Let time heal you
+// Do not cry
+// But if you feel like so
+// You know I'll be there
+// Let this be my last kiss
+// For you'll always be 
+// My honey, my everything
+
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -18,6 +30,7 @@
 #include "omen_hw.h"
 #include "rgb_anim.h"
 #include "telemetry.h"
+#include "version.h"
 #include "wmi_bios.h"
 
 #include <windows.h>
@@ -79,7 +92,7 @@ struct ProfileSlot {
 enum HitId : int {
     ID_NONE = 0,
 
-    // Sidebar (7 pages)
+    // Sidebar (8 pages)
     ID_NAV_DASHBOARD = 100,
     ID_NAV_PERF = 101,
     ID_NAV_LIGHTING = 102,
@@ -87,6 +100,7 @@ enum HitId : int {
     ID_NAV_DEVICE = 104,
     ID_NAV_GPU = 105,
     ID_NAV_SETTINGS = 106,
+    ID_NAV_ABOUT = 107,
     ID_BTN_ELEVATE = 110,
     ID_BTN_HIDE_TRAY = 111,
     ID_BTN_REFRESH = 112,
@@ -161,6 +175,14 @@ enum HitId : int {
     ID_SLIDER_MON_CONTRAST = 471,
     ID_MON_PRESET_BASE = 475,  // 475..479
     ID_MON_INPUT_BASE = 480,   // 480..484
+
+    // About tab links & version easter egg
+    ID_ABOUT_VERSION = 500,
+    ID_ABOUT_WEBSITE = 501,
+    ID_ABOUT_GITHUB = 502,
+    ID_ABOUT_TWITTER = 503,
+    ID_ABOUT_TELEGRAM = 504,
+    ID_ABOUT_EMAIL = 505,
 
     // Floating Fn+P OSD tiles
     ID_OSD_SLOT_BASE = 600,  // 600..603
@@ -288,11 +310,12 @@ struct AppState {
 
     // UI-only rendering & interaction state (never touched by worker threads)
     D2dCanvas canvas{};
-    int active_page = 0;  // 0=Dashboard, 1=Performance, 2=Lighting, 3=Automation, 4=Device, 5=Displays/MUX, 6=Settings
+    int active_page = 0;  // 0=Dashboard, 1=Performance, 2=Lighting, 3=Automation, 4=Device, 5=Displays/MUX, 6=Settings, 7=About
     int perf_subtab = 0;  // 0=Profiles & Fans, 1=Power & CleanCreek
     int disp_subtab = 0;  // 0=GPU MUX, 1=External Monitors
     int selected_mon_idx = 0;
     bool monitors_auto_scanned = false;
+    int about_ver_clicks = 0;
     int hovered_id = ID_NONE;
     int dragging_slider_id = ID_NONE;
     int dragging_curve_idx = -1;
@@ -2211,14 +2234,14 @@ void RenderSidebar(AppState& st, float H) {
     c.DrawTextStr(L"HP OMEN & Victus", MakeRect(56.0f, 40.0f, sw - 12.0f, 54.0f),
                   FontRole::Small, palette::Hex(palette::kTextDim));
 
-    const wchar_t* nav_labels[7] = {
-        L"Dashboard", L"Performance", L"Lighting", L"Automation", L"Device", L"Displays", L"Settings"
+    const wchar_t* nav_labels[8] = {
+        L"Dashboard", L"Performance", L"Lighting", L"Automation", L"Device", L"Displays", L"Settings", L"About"
     };
-    const int nav_icons[7] = {0, 1, 2, 6, 3, 4, 5};
-    for (int i = 0; i < 7; ++i) {
-        float y = 70.0f + i * 38.0f;
+    const int nav_icons[8] = {0, 1, 2, 6, 3, 4, 5, 7};
+    for (int i = 0; i < 8; ++i) {
+        float y = 66.0f + i * 37.0f;
         int id = ID_NAV_DASHBOARD + i;
-        c.DrawNavItem(id, MakeRect(12.0f, y, sw - 12.0f, y + 33.0f),
+        c.DrawNavItem(id, MakeRect(12.0f, y, sw - 12.0f, y + 32.0f),
                       nav_labels[i], nav_icons[i], st.active_page == i, st.hovered_id == id);
     }
 
@@ -3320,6 +3343,92 @@ void RenderPageSettings(AppState& st, float x0, float x1) {
                  palette::Hex(palette::kAccent));
 }
 
+void RenderPageAbout(AppState& st, float x0, float x1) {
+    auto& c = st.canvas;
+    float cw = x1 - x0;
+    const std::wstring build_id = GetAppBuildId();
+
+    // Card 1: App identity, clickable version badge (5-click easter egg), author & website
+    UiRect c1 = MakeRect(x0, 62.0f, x1, 226.0f);
+    c.DrawCard(c1);
+
+    c.DrawOmenDiamond(x0 + 48.0f, c1.top + 54.0f, 22.0f);
+    c.DrawTextStr(kAppName, MakeRect(x0 + 88.0f, c1.top + 18.0f, x0 + 210.0f, c1.top + 48.0f),
+                  FontRole::PageTitle, palette::Hex(palette::kTextPrimary));
+
+    std::wstring ver_pill = std::wstring(kAppVersion) + L"  \u2022  Build " + build_id;
+    c.DrawButton(ID_ABOUT_VERSION,
+                 MakeRect(x0 + 206.0f, c1.top + 22.0f, x0 + 420.0f, c1.top + 46.0f),
+                 ver_pill, false, st.hovered_id == ID_ABOUT_VERSION, true, false,
+                 palette::Hex(palette::kAccent));
+
+    c.DrawTextStr(L"Lightweight native control hub for HP OMEN and HP Victus laptops.",
+                  MakeRect(x0 + 88.0f, c1.top + 54.0f, x1 - 16.0f, c1.top + 74.0f),
+                  FontRole::Body, palette::Hex(palette::kTextPrimary));
+    c.DrawTextStr(L"Controls performance profiles, custom fan curves, BIOS power limits, RGB lighting, GPU MUX, and monitors.",
+                  MakeRect(x0 + 88.0f, c1.top + 74.0f, x1 - 16.0f, c1.top + 96.0f),
+                  FontRole::Small, palette::Hex(palette::kTextMuted));
+
+    c.DrawLine(x0 + 16.0f, c1.bottom - 52.0f, x1 - 16.0f, c1.bottom - 52.0f, palette::Hex(palette::kBorder, 0.7f), 1.0f);
+    c.DrawTextStr(L"Made by " + std::wstring(kAuthorName),
+                  MakeRect(x0 + 16.0f, c1.bottom - 44.0f, x0 + 180.0f, c1.bottom - 12.0f),
+                  FontRole::BodyBold, palette::Hex(palette::kTextPrimary));
+    c.DrawTextStr(kAuthorWebsite,
+                  MakeRect(x0 + 130.0f, c1.bottom - 44.0f, x1 - 180.0f, c1.bottom - 12.0f),
+                  FontRole::Mono, palette::Hex(palette::kCyan));
+    c.DrawButton(ID_ABOUT_WEBSITE,
+                 MakeRect(x1 - 168.0f, c1.bottom - 42.0f, x1 - 16.0f, c1.bottom - 12.0f),
+                 L"Visit Website", false, st.hovered_id == ID_ABOUT_WEBSITE, true, true);
+
+    // Card 2: Contact & social links (2x2 clickable grid)
+    UiRect c2 = MakeRect(x0, 238.0f, x1, 456.0f);
+    c.DrawCard(c2, L"CONTACT & LINKS");
+
+    const struct {
+        int id;
+        const wchar_t* title;
+        const wchar_t* sub;
+        uint32_t accent;
+    } links[4] = {
+        {ID_ABOUT_GITHUB,   L"GitHub  (codefl0w)",    L"Repositories, code & public contributions", palette::kTextPrimary},
+        {ID_ABOUT_TWITTER,  L"X / Twitter  (@codefl0w_)", L"DMs, updates & developer thoughts",     palette::kCyan},
+        {ID_ABOUT_TELEGRAM, L"Telegram  (@codefl0w)", L"Direct messaging & quick chat",             0x38BDF8},
+        {ID_ABOUT_EMAIL,    L"Proton Mail",           L"fl0w_dev@protonmail.com",                   0xA855F7},
+    };
+    float lw = (cw - 32.0f - 12.0f) * 0.5f;
+    float lh = 76.0f;
+    for (int i = 0; i < 4; ++i) {
+        int col = i % 2;
+        int row = i / 2;
+        float lx = x0 + 16.0f + static_cast<float>(col) * (lw + 12.0f);
+        float ly = c2.top + 38.0f + static_cast<float>(row) * (lh + 12.0f);
+        c.DrawModeCard(links[i].id, MakeRect(lx, ly, lx + lw, ly + lh),
+                       links[i].title, links[i].sub, false, st.hovered_id == links[i].id,
+                       true, palette::Hex(links[i].accent));
+    }
+
+    // Card 3: Build details
+    UiRect c3 = MakeRect(x0, 468.0f, x1, 568.0f);
+    c.DrawCard(c3, L"BUILD DETAILS");
+
+    const struct { const wchar_t* k; std::wstring v; } binfo[4] = {
+        {L"VERSION", kAppVersion},
+        {L"BUILD ID", build_id},
+        {L"AUTHOR", kAuthorName},
+        {L"TARGET", L"Win32 / C++20 x64"},
+    };
+    float pw = (cw - 32.0f - 24.0f) / 4.0f;
+    for (int i = 0; i < 4; ++i) {
+        float px = x0 + 16.0f + static_cast<float>(i) * (pw + 8.0f);
+        UiRect pr = MakeRect(px, c3.top + 38.0f, px + pw, c3.bottom - 14.0f);
+        c.FillRoundRect(pr, 8.0f, palette::Hex(palette::kBgControl));
+        c.DrawTextStr(binfo[i].k, MakeRect(pr.left + 10.0f, pr.top + 5.0f, pr.right - 8.0f, pr.top + 20.0f),
+                      FontRole::Small, palette::Hex(palette::kTextDim));
+        c.DrawTextStr(binfo[i].v, MakeRect(pr.left + 10.0f, pr.top + 21.0f, pr.right - 8.0f, pr.bottom - 4.0f),
+                      FontRole::Mono, palette::Hex(palette::kTextPrimary));
+    }
+}
+
 void RenderPagePerfPower(AppState& st, float x0, float x1) {
     auto& c = st.canvas;
     const auto& u = st.ui;
@@ -3610,11 +3719,11 @@ void RenderFrame(AppState& st, HDC paint_dc) {
     float x0 = 224.0f;
     float x1 = W - 20.0f;
 
-    const wchar_t* titles[7] = {
+    const wchar_t* titles[8] = {
         L"Dashboard", L"Performance", L"Keyboard Lighting",
-        L"Automation & HUD", L"Device Specs", L"Displays", L"Settings"
+        L"Automation & HUD", L"Device Specs", L"Displays", L"Settings", L"About"
     };
-    st.canvas.DrawTextStr(titles[std::clamp(st.active_page, 0, 6)],
+    st.canvas.DrawTextStr(titles[std::clamp(st.active_page, 0, 7)],
                           MakeRect(x0, 14.0f, x0 + 220.0f, 52.0f),
                           FontRole::PageTitle, palette::Hex(palette::kTextPrimary));
 
@@ -3655,7 +3764,8 @@ void RenderFrame(AppState& st, HDC paint_dc) {
         if (st.disp_subtab == 0) RenderPageGpuMux(st, x0, x1);
         else RenderPageMonitors(st, x0, x1);
     }
-    else RenderPageSettings(st, x0, x1);
+    else if (st.active_page == 6) RenderPageSettings(st, x0, x1);
+    else RenderPageAbout(st, x0, x1);
 
     st.ui.working_set_mb = ReadWorkingSetMb();
     st.canvas.DrawTextStr(st.ui.status_msg, MakeRect(x0, H - 26.0f, x1 - 110.0f, H - 6.0f),
@@ -3798,7 +3908,7 @@ void UpdateSliderFromX(AppState& st, int slider_id, float dip_x, bool commit_hw)
 void HandleClick(AppState& st, int id, float dip_x, float dip_y) {
     if (id == ID_NONE) return;
 
-    if (id >= ID_NAV_DASHBOARD && id <= ID_NAV_SETTINGS) {
+    if (id >= ID_NAV_DASHBOARD && id <= ID_NAV_ABOUT) {
         st.active_page = id - ID_NAV_DASHBOARD;
         st.ui_page.store(st.active_page, std::memory_order_relaxed);
         if (st.active_page == 6) {
@@ -4132,6 +4242,25 @@ void HandleClick(AppState& st, int id, float dip_x, float dip_y) {
         SetUiStatusLocal(st, L"Floating Vitals HUD position updated.");
         return;
     }
+
+    // About tab actions: 5-click version easter egg & external links
+    if (id == ID_ABOUT_VERSION) {
+        ++st.about_ver_clicks;
+        if (st.about_ver_clicks >= kEasterEggClicksRequired) {
+            st.about_ver_clicks = 0;
+            MessageBoxW(st.hwnd, kEasterEggMessage, kEasterEggTitle, MB_OK | MB_ICONINFORMATION);
+        }
+        return;
+    }
+    auto open_url = [&](const wchar_t* url, const wchar_t* label) {
+        ShellExecuteW(st.hwnd, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
+        SetUiStatusLocal(st, std::wstring(L"Opened ") + label + L".");
+    };
+    if (id == ID_ABOUT_WEBSITE)  { open_url(kAuthorWebsite, L"codefl0w.xyz"); return; }
+    if (id == ID_ABOUT_GITHUB)   { open_url(L"https://github.com/codefl0w", L"GitHub"); return; }
+    if (id == ID_ABOUT_TWITTER)  { open_url(L"https://x.com/codefl0w_", L"X / Twitter"); return; }
+    if (id == ID_ABOUT_TELEGRAM) { open_url(L"https://t.me/codefl0w", L"Telegram"); return; }
+    if (id == ID_ABOUT_EMAIL)    { open_url(L"mailto:fl0w_dev@protonmail.com", L"Proton Mail"); return; }
 }
 
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

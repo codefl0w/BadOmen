@@ -444,6 +444,12 @@ void D2dCanvas::DrawNavItem(
         };
         Gdiplus::SolidBrush br(ToGpColor(ic));
         impl_->gfx->FillPolygon(&br, bolt, 6);
+    } else if (icon_kind == 7) {
+        // Info circle (i) icon for About
+        Gdiplus::Pen pen(ToGpColor(ic), 1.6f);
+        impl_->gfx->DrawEllipse(&pen, cx - 6.8f, cy - 6.8f, 13.6f, 13.6f);
+        FillCircle(cx, cy - 3.0f, 1.2f, ic);
+        DrawLine(cx, cy - 0.5f, cx, cy + 4.2f, ic, 1.8f);
     } else {
         Gdiplus::Pen pen(ToGpColor(ic), 1.7f);
         impl_->gfx->DrawEllipse(&pen, cx - 4.8f, cy - 4.8f, 9.6f, 9.6f);

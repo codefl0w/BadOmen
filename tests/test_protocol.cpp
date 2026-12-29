@@ -4,6 +4,7 @@
 #include "../src/omen_hw.h"
 #include "../src/rgb_anim.h"
 #include "../src/telemetry.h"
+#include "../src/version.h"
 #include "../src/wmi_bios.h"
 
 #include <cassert>
@@ -357,6 +358,11 @@ int main() {
     assert(ParseMonitorColorPreset(L"warm", vcp_pr) && vcp_pr == 0x05);
     assert(ParseMonitorColorPreset(L"cool", vcp_pr) && vcp_pr == 0x08);
     assert(!ParseMonitorColorPreset(L"invalid", vcp_pr));
+
+    // 16. Build ID date formatting ("1108" + YYMMDD)
+    assert(BuildIdFromDate("Dec 29 2026") == L"1108261229");
+    assert(BuildIdFromDate("Jan  5 2027") == L"1108270105");
+    assert(GetAppBuildId().size() == 10 && GetAppBuildId().rfind(L"1108", 0) == 0);
 
     std::cout << "All BadOmen protocol, animation, fan curve, automation, power limit, CleanCreek & DDC/CI tests passed.\n";
     return 0;

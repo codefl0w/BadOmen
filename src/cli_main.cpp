@@ -4,6 +4,7 @@
 #include "omen_hw.h"
 #include "rgb_anim.h"
 #include "telemetry.h"
+#include "version.h"
 #include "wmi_bios.h"
 
 #include <atomic>
@@ -1599,6 +1600,10 @@ int wmain(int argc, wchar_t* argv[]) {
 
     std::wstring cmd = ToLower(args[0]);
     if (cmd == L"-h" || cmd == L"--help" || cmd == L"help") { PrintUsage(); return 0; }
+    if (cmd == L"-v" || cmd == L"--version" || cmd == L"version") {
+        std::wcout << kAppName << L" " << kAppVersion << L" (Build " << GetAppBuildId() << L") by " << kAuthorName << L"\n";
+        return 0;
+    }
     if (cmd == L"info") return CmdInfoOrStatus(false);
     if (cmd == L"status") return CmdInfoOrStatus(true);
     if (cmd == L"hub") return CmdHub(args);

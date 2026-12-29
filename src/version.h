@@ -1,0 +1,55 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace badomen {
+
+// App version and build ID metadata.
+inline constexpr const wchar_t* kAppName = L"BadOmen";
+inline constexpr const wchar_t* kAppVersion = L"v0.1.0";
+inline constexpr const wchar_t* kBuildIdPrefix = L"1108";
+inline constexpr const wchar_t* kAuthorName = L"fl0w";
+inline constexpr const wchar_t* kAuthorWebsite = L"https://codefl0w.xyz";
+
+// 5-click easter egg popup on the About tab version badge.
+// Customize title, body text, or click threshold right here.
+inline constexpr int kEasterEggClicksRequired = 5;
+inline constexpr const wchar_t* kEasterEggTitle = L"BadOmen // Secret Unlocked";
+inline constexpr const wchar_t* kEasterEggMessage =
+    L"You found the secret!\n\n"
+    L"Zero Electron. Zero ads. ~6 MB RAM.\n"
+    L"Your laptop fans can finally rest in peace.\n\n"
+    L"- fl0w (https://codefl0w.xyz)";
+
+// Parses C++ __DATE__ ("Mmm DD YYYY", e.g. "Dec 29 2026") into "1108YYMMDD" ("1108261229").
+inline std::wstring BuildIdFromDate(const char* date_str) {
+    if (!date_str || date_str[0] == '\0') return std::wstring(kBuildIdPrefix) + L"000000";
+
+    const char* months[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    int mm = 1;
+    for (int i = 0; i < 12; ++i) {
+        if (date_str[0] == months[i][0] &&
+            date_str[1] == months[i][1] &&
+            date_str[2] == months[i][2]) {
+            mm = i + 1;
+            break;
+        }
+    }
+
+    int dd = (date_str[4] == ' ' ? 0 : (date_str[4] - '0') * 10) + (date_str[5] - '0');
+    int yy = (date_str[9] - '0') * 10 + (date_str[10] - '0');
+
+    wchar_t buf[16]{};
+    swprintf_s(buf, L"%s%02d%02d%02d", kBuildIdPrefix, yy, mm, dd);
+    return buf;
+}
+
+inline std::wstring GetAppBuildId() {
+    return BuildIdFromDate(__DATE__);
+}
+
+}  // namespace badomen
