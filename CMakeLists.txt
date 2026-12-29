@@ -12,6 +12,7 @@ add_library(badomen_core STATIC
     src/hid_lighting.cpp
     src/fan_curve.cpp
     src/automation.cpp
+    src/monitor_ddc.cpp
     src/config.cpp
     src/hub_control.cpp
 )

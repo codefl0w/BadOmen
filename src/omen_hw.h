@@ -32,6 +32,7 @@ constexpr uint32_t kTypeGetBiosSensor = 0x23u;       // 35: in[0]=sensorId (0..4
 constexpr uint32_t kTypeGetMaxFan = 0x26u;           // 38: out[0]=0(Off)/1(On)
 constexpr uint32_t kTypeSetMaxFan = 0x27u;           // 39: in[0]=0(Off)/1(On)
 constexpr uint32_t kTypeSystemDesignData = 0x28u;    // 40: 128-byte BIOS capability descriptor
+constexpr uint32_t kTypeSetPowerLimit = 0x29u;       // 41: 4-byte {pl2, pl1, pl4, concurrentTdp} (0xFF=skip)
 constexpr uint32_t kTypeGetPowerData = 0x2Au;        // 42: out[6]=PL4, out[7]=concurrentTdp
 constexpr uint32_t kTypeKeyboardType = 0x2Bu;        // 43: out[0]=NbKeyboardLightingType (0..7)
 constexpr uint32_t kTypeGetFanType = 0x2Cu;          // 44: nibbles=FanType, bytes 8..9=CleanCreek bits
@@ -40,6 +41,7 @@ constexpr uint32_t kTypeSetFanLevel = 0x2Eu;         // 46: 128-byte {fan1, fan2
 constexpr uint32_t kTypeGetFanTable = 0x2Fu;         // 47: 128-byte BIOS fan RPM/dB step table
 constexpr uint32_t kTypeSetIdleBacklight = 0x31u;    // 49: in[0]=0/1 backlight idle control
 constexpr uint32_t kTypeGetThrottling = 0x35u;       // 53: in={0,4,0,0} -> thermal throttling status
+constexpr uint32_t kTypeSetPowerLimitExt = 0x37u;    // 55: 128-byte 2-byte PL1/PL2/PL4 & IccMax (sub-cmd 0x0F)
 
 // kLedControl (0x20009) CommandTypes
 constexpr uint32_t kTypeLedIsSupported = 0x01u;      // 1: legacy OMEN lighting support probe
@@ -143,8 +145,18 @@ struct SystemDesignData {
     bool sw_fan_control_supported = false;
     bool extreme_mode_supported = false;
     bool extreme_mode_unlocked = false;
+    bool two_byte_power_limit_supported = false;
     uint8_t gpu_support_mask = 0;
     std::vector<uint8_t> raw;
+};
+
+struct BiosPowerLimits {
+    uint16_t pl1_watts = 65;
+    uint16_t pl2_watts = 95;
+    uint16_t pl4_watts = 140;
+    uint16_t icc_max_amps = 140;
+
+    bool operator==(const BiosPowerLimits&) const = default;
 };
 
 struct FanTableRow {
@@ -203,6 +215,8 @@ struct OmenCapabilities {
     bool max_fan_supported = false;
     bool sw_fan_control_supported = false;
     bool clean_creek_supported = false;
+    uint16_t clean_creek_fan_mask = 0;
+    bool legacy_clean_creek_supported = false;
     FanTable fan_table{};
 
     bool gpu_power_supported = false;
@@ -239,7 +253,21 @@ SystemDesignData DecodeSystemDesignData(
 uint8_t EncodeThermalPolicyByte(ThermalProfile profile, ThermalPolicyVersion ver);
 FanTable ParseFanTable(const std::vector<uint8_t>& buf);
 std::vector<uint8_t> FanLevelsForPercent(const FanTable& table, uint8_t percent);
-std::vector<FanRole> DecodeFanRoles(const std::vector<uint8_t>& buf, bool* out_clean_creek = nullptr);
+std::vector<FanRole> DecodeFanRoles(
+    const std::vector<uint8_t>& buf,
+    bool* out_clean_creek = nullptr,
+    uint16_t* out_clean_creek_mask = nullptr);
+
+// Pure BIOS power limit & CleanCreek reverse-fan encoders (unit-tested without hardware).
+void SanitizeBiosPowerLimits(BiosPowerLimits& p, uint16_t max_psu_watts, bool two_byte_supported);
+std::vector<uint8_t> EncodePowerLimits1Byte(uint8_t pl1_watts, uint8_t pl2_watts);
+std::vector<uint8_t> EncodePl41Byte(uint8_t pl4_watts);
+std::vector<uint8_t> EncodePowerLimits2Byte(uint16_t pl1_watts, uint16_t pl2_watts);
+std::vector<uint8_t> EncodePl42Byte(uint16_t pl4_watts);
+std::vector<uint8_t> EncodeIccMaxPayload(uint16_t icc_amps);
+std::vector<uint8_t> EncodeCleanCreekStartLevels(uint8_t fan_count, uint16_t cc_mask, uint8_t speed_100rpm);
+std::vector<uint8_t> EncodeCleanCreekStopLevels(uint8_t fan_count, uint16_t cc_mask);
+bool CheckCleanCreekSafety(bool on_ac_power, int gpu_temp_c, int ir_temp_c, std::wstring& out_reason);
 
 bool DecodeFourZoneBuffer(const std::vector<uint8_t>& buf, FourZoneColors& out);
 bool EncodeFourZoneBuffer(std::vector<uint8_t>& in_out_buf, const FourZoneColors& colors);
@@ -274,7 +302,11 @@ public:
 
     // Fan Control & Telemetry
     bool GetFanCountAndProtection(uint8_t& out_fans, bool& out_ocp, bool& out_otp, std::wstring& err);
-    bool GetFanRoles(std::vector<FanRole>& out_roles, bool& out_clean_creek, std::wstring& err);
+    bool GetFanRoles(
+        std::vector<FanRole>& out_roles,
+        bool& out_clean_creek,
+        std::wstring& err,
+        uint16_t* out_clean_creek_mask = nullptr);
     bool GetFanTable(FanTable& out_table, std::wstring& err);
     bool GetFanSpeeds(std::vector<uint32_t>& out_rpms, std::wstring& err);
     bool GetMaxFan(bool& out_on, std::wstring& err);
@@ -282,6 +314,22 @@ public:
     bool SetFanLevels(const std::vector<uint8_t>& levels_100rpm, std::wstring& err);
     bool SetFanPercent(uint8_t percent, const FanTable& table, std::wstring& err);
     bool SetFanAuto(ThermalProfile profile, ThermalPolicyVersion ver, std::wstring& err);
+
+    // CleanCreek Reverse-Fan Dust Cleaning (Modern 0x20008/0x2E bit7 + Legacy 0x01/0x02 0x2C)
+    bool IsLegacyCleanCreekSupported(bool& out_supported, std::wstring& err);
+    bool TriggerLegacyCleanCreek(std::wstring& err);
+    bool StartModernCleanCreek(uint8_t fan_count, uint16_t cc_mask, uint8_t speed_100rpm, std::wstring& err);
+    bool StopModernCleanCreek(
+        uint8_t fan_count,
+        uint16_t cc_mask,
+        ThermalProfile profile,
+        ThermalPolicyVersion ver,
+        std::wstring& err);
+
+    // BIOS Unleashed CPU Power Limits (PL1 / PL2 / PL4 / IccMax via 0x20008 0x29 & 0x37)
+    bool SetCpuPowerLimits(uint16_t pl1_watts, uint16_t pl2_watts, bool use_two_byte, std::wstring& err);
+    bool SetCpuPl4(uint16_t pl4_watts, bool use_two_byte, std::wstring& err);
+    bool SetCpuIccMax(uint16_t icc_amps, std::wstring& err);
 
     // GPU Power (cTGP / Dynamic Boost PPAB / D-state)
     bool GetGpuPower(GpuPowerState& out_state, std::wstring& err);

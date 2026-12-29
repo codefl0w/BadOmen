@@ -14,6 +14,7 @@
 #include "fan_curve.h"
 #include "hid_lighting.h"
 #include "hub_control.h"
+#include "monitor_ddc.h"
 #include "omen_hw.h"
 #include "rgb_anim.h"
 #include "telemetry.h"
@@ -105,6 +106,15 @@ enum HitId : int {
     ID_GPUPWR_MAX = 222,
     ID_HZ_BASE = 230,          // 230..237
     ID_CURVE_PT_BASE = 240,    // 240..244 (5 draggable points)
+    ID_PERF_SUBTAB_0 = 250,
+    ID_PERF_SUBTAB_1 = 251,
+    ID_SLIDER_PL1 = 252,
+    ID_SLIDER_PL2 = 253,
+    ID_SLIDER_PL4 = 254,
+    ID_SLIDER_ICC = 255,
+    ID_BTN_PWR_APPLY = 256,
+    ID_BTN_PWR_RESET = 257,
+    ID_BTN_CLEANCREEK = 258,
 
     // Lighting & Animations
     ID_KB_ZONE_BASE = 300,      // 300..303
@@ -142,6 +152,16 @@ enum HitId : int {
     ID_TOGGLE_VITALS_HUD = 450,
     ID_HUD_CORNER_BASE = 451,  // 451..454
 
+    // Displays & External Monitor DDC/CI
+    ID_DISP_SUBTAB_0 = 460,
+    ID_DISP_SUBTAB_1 = 461,
+    ID_BTN_MON_SCAN = 462,
+    ID_MON_SELECT_BASE = 465,  // 465..468
+    ID_SLIDER_MON_BRIGHT = 470,
+    ID_SLIDER_MON_CONTRAST = 471,
+    ID_MON_PRESET_BASE = 475,  // 475..479
+    ID_MON_INPUT_BASE = 480,   // 480..484
+
     // Floating Fn+P OSD tiles
     ID_OSD_SLOT_BASE = 600,  // 600..603
 };
@@ -175,6 +195,14 @@ enum class HwCmdKind {
     UpdateAutomationConfig,
     PowerSourceChanged,
     NotifyUserHz,
+    ApplyBiosPowerLimits,
+    ResetBiosPowerLimits,
+    StartCleanCreek,
+    StopCleanCreek,
+    ScanMonitors,
+    SetMonitorBrightness,
+    SetMonitorContrast,
+    SetMonitorVcp,
     SetGpuPower,
     SetStaticColors,
     SetBacklight,
@@ -192,7 +220,9 @@ struct HwCmd {
     bool flag = false;
     uint8_t value = 0;
     uint32_t u32_val = 0;
+    uint32_t vcp_val = 0;
     GpuPowerState gpu_power{};
+    BiosPowerLimits bios_power{};
     FourZoneColors colors{};
     RgbEffect effect = RgbEffect::Static;
     GpuMode gpu_mode = GpuMode::Unknown;
@@ -221,6 +251,11 @@ struct SharedSnapshot {
     bool fan_curve_active = false;
     uint8_t fan_curve_target_pct = 0;
     int fan_curve_temp_c = 0;
+    bool clean_creek_running = false;
+    int clean_creek_remaining_sec = 0;
+
+    std::vector<ExternalMonitorInfo> external_monitors;
+    bool monitors_scanned = false;
 
     ThermalProfile effective_profile = ThermalProfile::Balanced;
     bool auto_battery_eco_active = false;
@@ -253,7 +288,11 @@ struct AppState {
 
     // UI-only rendering & interaction state (never touched by worker threads)
     D2dCanvas canvas{};
-    int active_page = 0;  // 0=Dashboard, 1=Performance, 2=Lighting, 3=Automation, 4=Device, 5=GPU MUX, 6=Settings
+    int active_page = 0;  // 0=Dashboard, 1=Performance, 2=Lighting, 3=Automation, 4=Device, 5=Displays/MUX, 6=Settings
+    int perf_subtab = 0;  // 0=Profiles & Fans, 1=Power & CleanCreek
+    int disp_subtab = 0;  // 0=GPU MUX, 1=External Monitors
+    int selected_mon_idx = 0;
+    bool monitors_auto_scanned = false;
     int hovered_id = ID_NONE;
     int dragging_slider_id = ID_NONE;
     int dragging_curve_idx = -1;
@@ -752,6 +791,21 @@ void HardwareWorkerMain(AppState* st) {
     auto next_fan_keepalive = clock::now() + std::chrono::seconds(25);
     auto next_game_scan = clock::now() + std::chrono::milliseconds(1500);
     auto next_anim = clock::now();
+    clock::time_point clean_creek_end{};
+    clock::time_point next_cc_tick{};
+
+    auto stop_clean_creek = [&](const std::wstring& msg) {
+        if (!local.clean_creek_running) return;
+        local.clean_creek_running = false;
+        local.clean_creek_remaining_sec = 0;
+        if (local.bios_ready) {
+            OmenHardware hw(bios);
+            std::wstring err;
+            hw.StopModernCleanCreek(local.caps.fan_count, local.caps.clean_creek_fan_mask,
+                                    current_profile, local.caps.design.thermal_policy_version, err);
+        }
+        local.status_msg = msg;
+    };
 
     auto step_fan_curve = [&](bool force_write) {
         if (!local.bios_ready || !local.fan_curve_active || !local.caps.fan_table.valid()) return;
@@ -835,6 +889,9 @@ void HardwareWorkerMain(AppState* st) {
                 }
                 if ((local.manual_fan_active || local.fan_curve_active) && next_fan_keepalive < wake_at) {
                     wake_at = next_fan_keepalive;
+                }
+                if (local.clean_creek_running && next_cc_tick < wake_at) {
+                    wake_at = next_cc_tick;
                 }
                 st->cmd_cv.wait_until(lk, wake_at, [&] {
                     return st->stop_workers.load(std::memory_order_relaxed) || !st->cmd_queue.empty();
@@ -997,6 +1054,136 @@ void HardwareWorkerMain(AppState* st) {
                 case HwCmdKind::NotifyUserHz:
                     QueryPrimaryDisplayMode(local.disp_info);
                     auto_engine.NotifyUserHz(cmd.u32_val, local.tel.on_ac_power);
+                    dirty_snap = true;
+                    break;
+
+                case HwCmdKind::ApplyBiosPowerLimits:
+                    if (local.bios_ready) {
+                        BiosPowerLimits lim = cmd.bios_power;
+                        SanitizeBiosPowerLimits(lim, local.caps.design.shipping_adapter_watts,
+                                                local.caps.design.two_byte_power_limit_supported);
+                        OmenHardware hw(bios);
+                        bool use2b = local.caps.design.two_byte_power_limit_supported;
+                        std::wstring e1, e2, e3;
+                        bool ok1 = hw.SetCpuPowerLimits(lim.pl1_watts, lim.pl2_watts, use2b, e1);
+                        bool ok2 = hw.SetCpuPl4(lim.pl4_watts, use2b, e2);
+                        bool ok3 = hw.SetCpuIccMax(lim.icc_max_amps, e3);
+                        local.power_diag = hw.GetPowerDiagnostics();
+                        if (ok1 || ok2 || ok3) {
+                            wchar_t buf[128];
+                            swprintf_s(buf, L"Applied BIOS power limits: PL1 %uW, PL2 %uW, PL4 %uW, IccMax %uA.",
+                                       lim.pl1_watts, lim.pl2_watts, lim.pl4_watts, lim.icc_max_amps);
+                            local.status_msg = buf;
+                        } else {
+                            local.status_msg = L"BIOS power limit write failed: " + (e1.empty() ? e2 : e1);
+                        }
+                        dirty_snap = true;
+                    }
+                    break;
+
+                case HwCmdKind::ResetBiosPowerLimits:
+                    if (local.bios_ready) {
+                        apply_profile(current_profile, sync_win_power);
+                        OmenHardware hw(bios);
+                        local.power_diag = hw.GetPowerDiagnostics();
+                        local.status_msg = L"Stock BIOS power limits reloaded for " +
+                                           std::wstring(ThermalProfileName(current_profile)) + L".";
+                        dirty_snap = true;
+                    }
+                    break;
+
+                case HwCmdKind::StartCleanCreek:
+                    if (local.bios_ready && !local.clean_creek_running) {
+                        if (!local.caps.clean_creek_supported && !local.caps.legacy_clean_creek_supported) {
+                            local.status_msg = L"CleanCreek reverse-fan cleaning is not supported by this BIOS.";
+                            dirty_snap = true;
+                            break;
+                        }
+                        OmenHardware hw(bios);
+                        local.tel = PollSystemTelemetry(cpu_sampler, nvml);
+                        local.bios_sensors = hw.GetBiosSensors();
+                        std::wstring reason;
+                        if (!CheckCleanCreekSafety(local.tel.on_ac_power,
+                                                   local.tel.nv.available ? local.tel.nv.temp_c : -1,
+                                                   local.bios_sensors.ir_temp_c, reason)) {
+                            local.status_msg = L"CleanCreek blocked: " + reason;
+                            dirty_snap = true;
+                            break;
+                        }
+                        if (local.caps.clean_creek_supported) {
+                            local.max_fan_on = false;
+                            local.manual_fan_active = false;
+                            local.fan_curve_active = false;
+                            if (hw.StartModernCleanCreek(local.caps.fan_count, local.caps.clean_creek_fan_mask, 30, err)) {
+                                local.clean_creek_running = true;
+                                local.clean_creek_remaining_sec = 15;
+                                clean_creek_end = clock::now() + std::chrono::seconds(15);
+                                next_cc_tick = clock::now() + std::chrono::seconds(1);
+                                local.status_msg = L"CleanCreek reverse-fan dust cleaning running (15s)...";
+                            } else {
+                                local.status_msg = L"CleanCreek start failed: " + err;
+                            }
+                        } else if (hw.TriggerLegacyCleanCreek(err)) {
+                            local.status_msg = L"Legacy CleanCreek triggered in BIOS.";
+                        } else {
+                            local.status_msg = L"Legacy CleanCreek failed: " + err;
+                        }
+                        dirty_snap = true;
+                    }
+                    break;
+
+                case HwCmdKind::StopCleanCreek:
+                    stop_clean_creek(L"CleanCreek stopped; BIOS Auto fans restored.");
+                    dirty_snap = true;
+                    break;
+
+                case HwCmdKind::ScanMonitors:
+                    local.external_monitors = EnumerateExternalMonitors();
+                    local.monitors_scanned = true;
+                    local.status_msg = local.external_monitors.empty()
+                                           ? L"No DDC/CI external monitors detected."
+                                           : (L"Detected " + std::to_wstring(local.external_monitors.size()) +
+                                              L" DDC/CI external monitor(s).");
+                    dirty_snap = true;
+                    break;
+
+                case HwCmdKind::SetMonitorBrightness:
+                    if (SetExternalMonitorBrightness(cmd.u32_val, cmd.value, err)) {
+                        if (cmd.u32_val < local.external_monitors.size()) {
+                            local.external_monitors[cmd.u32_val].brightness = cmd.value;
+                        }
+                        local.status_msg = L"Monitor brightness set to " + std::to_wstring(cmd.value) + L"%.";
+                    } else {
+                        local.status_msg = err;
+                    }
+                    dirty_snap = true;
+                    break;
+
+                case HwCmdKind::SetMonitorContrast:
+                    if (SetExternalMonitorContrast(cmd.u32_val, cmd.value, err)) {
+                        if (cmd.u32_val < local.external_monitors.size()) {
+                            local.external_monitors[cmd.u32_val].contrast = cmd.value;
+                        }
+                        local.status_msg = L"Monitor contrast set to " + std::to_wstring(cmd.value) + L"%.";
+                    } else {
+                        local.status_msg = err;
+                    }
+                    dirty_snap = true;
+                    break;
+
+                case HwCmdKind::SetMonitorVcp:
+                    if (SetExternalMonitorVcp(cmd.u32_val, cmd.value, cmd.vcp_val, err)) {
+                        if (cmd.u32_val < local.external_monitors.size()) {
+                            if (cmd.value == vcp::kColorPreset) {
+                                local.external_monitors[cmd.u32_val].preset_code = static_cast<uint8_t>(cmd.vcp_val);
+                            } else if (cmd.value == vcp::kInputSource) {
+                                local.external_monitors[cmd.u32_val].input_code = static_cast<uint8_t>(cmd.vcp_val);
+                            }
+                        }
+                        local.status_msg = cmd.text.empty() ? L"Monitor setting applied." : cmd.text;
+                    } else {
+                        local.status_msg = err;
+                    }
                     dirty_snap = true;
                     break;
 
@@ -1223,8 +1410,31 @@ void HardwareWorkerMain(AppState* st) {
             next_telemetry = now + std::chrono::milliseconds(2000);
         }
 
-        // 4. Manual fan 25-second BIOS watchdog keepalive
-        if (local.bios_ready && local.manual_fan_active && !manual_fan_levels.empty() && now >= next_fan_keepalive) {
+        // 4. CleanCreek 1s safety watchdog & completion timer
+        if (local.clean_creek_running && now >= next_cc_tick) {
+            local.tel = PollSystemTelemetry(cpu_sampler, nvml);
+            if (local.bios_ready) {
+                OmenHardware hw(bios);
+                local.bios_sensors = hw.GetBiosSensors();
+            }
+            std::wstring reason;
+            if (!CheckCleanCreekSafety(local.tel.on_ac_power,
+                                       local.tel.nv.available ? local.tel.nv.temp_c : -1,
+                                       local.bios_sensors.ir_temp_c, reason)) {
+                stop_clean_creek(L"CleanCreek aborted: " + reason);
+            } else if (now >= clean_creek_end) {
+                stop_clean_creek(L"CleanCreek complete. Fans restored to BIOS Auto.");
+            } else {
+                auto rem = std::chrono::duration_cast<std::chrono::seconds>(clean_creek_end - now).count();
+                local.clean_creek_remaining_sec = static_cast<int>(std::max<long long>(1, rem));
+                next_cc_tick = now + std::chrono::seconds(1);
+            }
+            dirty_snap = true;
+        }
+
+        // 5. Manual fan 25-second BIOS watchdog keepalive
+        if (local.bios_ready && local.manual_fan_active && !local.clean_creek_running &&
+            !manual_fan_levels.empty() && now >= next_fan_keepalive) {
             OmenHardware hw(bios);
             std::wstring err;
             hw.SetFanLevels(manual_fan_levels, err);
@@ -1236,8 +1446,10 @@ void HardwareWorkerMain(AppState* st) {
         }
     }
 
-    // Safely hand fan control back to BIOS Auto when BadOmen shuts down cleanly.
-    if (local.bios_ready && (local.fan_curve_active || local.manual_fan_active)) {
+    // Safely stop CleanCreek or hand fan control back to BIOS Auto when BadOmen shuts down cleanly.
+    if (local.clean_creek_running) {
+        stop_clean_creek(L"CleanCreek stopped on exit.");
+    } else if (local.bios_ready && (local.fan_curve_active || local.manual_fan_active)) {
         OmenHardware hw(bios);
         std::wstring err;
         hw.SetFanAuto(current_profile, local.caps.design.thermal_policy_version, err);
@@ -2000,7 +2212,7 @@ void RenderSidebar(AppState& st, float H) {
                   FontRole::Small, palette::Hex(palette::kTextDim));
 
     const wchar_t* nav_labels[7] = {
-        L"Dashboard", L"Performance", L"Lighting", L"Automation", L"Device", L"GPU MUX", L"Settings"
+        L"Dashboard", L"Performance", L"Lighting", L"Automation", L"Device", L"Displays", L"Settings"
     };
     const int nav_icons[7] = {0, 1, 2, 6, 3, 4, 5};
     for (int i = 0; i < 7; ++i) {
@@ -3108,6 +3320,277 @@ void RenderPageSettings(AppState& st, float x0, float x1) {
                  palette::Hex(palette::kAccent));
 }
 
+void RenderPagePerfPower(AppState& st, float x0, float x1) {
+    auto& c = st.canvas;
+    const auto& u = st.ui;
+    float cw = x1 - x0;
+
+    // Card 1: BIOS CPU Power Limits (PL1 / PL2 / PL4 / IccMax)
+    UiRect c1 = MakeRect(x0, 62.0f, x1, 366.0f);
+    c.DrawCard(c1, L"BIOS CPU POWER LIMITS");
+
+    std::wstring pwr_fmt = u.bios_ready
+                               ? (u.caps.design.two_byte_power_limit_supported ? L"2-Byte BIOS (0x37)" : L"1-Byte BIOS (0x29)")
+                               : L"Admin required";
+    if (u.bios_ready && u.power_diag.has_power_data && u.power_diag.pl4_watts > 0) {
+        pwr_fmt += L"  \u2022  Live PL4: " + std::to_wstring(u.power_diag.pl4_watts) + L" W";
+    }
+    c.DrawTextStr(pwr_fmt, MakeRect(x0 + 220.0f, c1.top + 10.0f, x1 - 16.0f, c1.top + 28.0f),
+                  FontRole::SmallBold, palette::Hex(u.bios_ready ? palette::kCyan : palette::kTextDim),
+                  TextAlign::Trailing);
+
+    uint16_t psu = u.caps.design.shipping_adapter_watts;
+    bool two_b = u.caps.design.two_byte_power_limit_supported;
+    uint16_t max_pl1 = (psu >= 100) ? std::min<uint16_t>(200, static_cast<uint16_t>(psu - 30)) : 160;
+    uint16_t max_pl2 = (psu >= 100) ? std::min<uint16_t>(240, psu) : 200;
+    uint16_t max_pl4 = two_b ? 300 : 254;
+
+    const struct {
+        int id;
+        const wchar_t* label;
+        const wchar_t* unit;
+        uint16_t val;
+        uint16_t min_v;
+        uint16_t max_v;
+        uint32_t col;
+    } sliders[4] = {
+        {ID_SLIDER_PL1, L"PL1 Sustained Power", L" W", st.cfg.bios_power.pl1_watts, 15, max_pl1, palette::kCyan},
+        {ID_SLIDER_PL2, L"PL2 Short Burst Power", L" W", st.cfg.bios_power.pl2_watts, 25, max_pl2, palette::kAmber},
+        {ID_SLIDER_PL4, L"PL4 Peak Instant Power", L" W", st.cfg.bios_power.pl4_watts, 60, max_pl4, palette::kAccent},
+        {ID_SLIDER_ICC, L"IccMax Core Current Limit", L" A", st.cfg.bios_power.icc_max_amps, 60, 240, 0xA855F7},
+    };
+
+    for (int i = 0; i < 4; ++i) {
+        float ry = c1.top + 36.0f + static_cast<float>(i) * 50.0f;
+        c.DrawTextStr(sliders[i].label,
+                      MakeRect(x0 + 16.0f, ry, x0 + 280.0f, ry + 18.0f),
+                      FontRole::BodyBold,
+                      palette::Hex(u.bios_ready ? palette::kTextPrimary : palette::kTextMuted));
+        std::wstring vstr = std::to_wstring(sliders[i].val) + sliders[i].unit +
+                            L"  (" + std::to_wstring(sliders[i].min_v) + L"-" + std::to_wstring(sliders[i].max_v) + L")";
+        c.DrawTextStr(vstr, MakeRect(x1 - 220.0f, ry, x1 - 16.0f, ry + 18.0f),
+                      FontRole::SmallBold, palette::Hex(sliders[i].col), TextAlign::Trailing);
+        float frac = (sliders[i].max_v > sliders[i].min_v)
+                         ? static_cast<float>(sliders[i].val - sliders[i].min_v) /
+                               static_cast<float>(sliders[i].max_v - sliders[i].min_v)
+                         : 0.0f;
+        c.DrawSlider(sliders[i].id, MakeRect(x0 + 16.0f, ry + 18.0f, x1 - 16.0f, ry + 44.0f),
+                     frac, st.hovered_id == sliders[i].id, st.dragging_slider_id == sliders[i].id,
+                     true, palette::Hex(sliders[i].col));
+    }
+
+    c.DrawLine(x0 + 16.0f, c1.bottom - 52.0f, x1 - 16.0f, c1.bottom - 52.0f, palette::Hex(palette::kBorder, 0.7f), 1.0f);
+    c.DrawTextStr(L"Applied on demand via BIOS WMI. Reset Stock reloads the active profile defaults.",
+                  MakeRect(x0 + 16.0f, c1.bottom - 44.0f, x1 - 270.0f, c1.bottom - 12.0f),
+                  FontRole::Small, palette::Hex(palette::kTextDim));
+    c.DrawButton(ID_BTN_PWR_RESET,
+                 MakeRect(x1 - 260.0f, c1.bottom - 42.0f, x1 - 154.0f, c1.bottom - 12.0f),
+                 L"Reset Stock", false, st.hovered_id == ID_BTN_PWR_RESET, u.bios_ready);
+    c.DrawButton(ID_BTN_PWR_APPLY,
+                 MakeRect(x1 - 146.0f, c1.bottom - 42.0f, x1 - 16.0f, c1.bottom - 12.0f),
+                 L"Apply to BIOS", false, st.hovered_id == ID_BTN_PWR_APPLY, u.bios_ready, true);
+
+    // Card 2: CleanCreek Reverse-Fan Dust Cleaning
+    UiRect c2 = MakeRect(x0, 378.0f, x1, 576.0f);
+    c.DrawCard(c2, L"CLEANCREEK REVERSE-FAN CLEANING");
+
+    bool cc_sup = u.bios_ready && (u.caps.clean_creek_supported || u.caps.legacy_clean_creek_supported);
+    std::wstring cc_badge;
+    uint32_t cc_col = palette::kTextDim;
+    if (u.clean_creek_running) {
+        cc_badge = L"Running (" + std::to_wstring(u.clean_creek_remaining_sec) + L"s left)";
+        cc_col = palette::kAmber;
+    } else if (!u.bios_ready) {
+        cc_badge = L"Admin required";
+    } else if (u.caps.clean_creek_supported) {
+        cc_badge = L"Supported (Modern Reverse-Fan)";
+        cc_col = palette::kGreen;
+    } else if (u.caps.legacy_clean_creek_supported) {
+        cc_badge = L"Supported (Legacy BIOS)";
+        cc_col = palette::kGreen;
+    } else {
+        cc_badge = L"Not Supported by BIOS";
+    }
+    c.DrawTextStr(cc_badge, MakeRect(x0 + 260.0f, c2.top + 10.0f, x1 - 16.0f, c2.top + 28.0f),
+                  FontRole::SmallBold, palette::Hex(cc_col), TextAlign::Trailing);
+
+    int gpu_t = u.tel.nv.available ? u.tel.nv.temp_c : -1;
+    int ir_t = u.bios_sensors.ir_temp_c;
+    std::wstring safety_reason;
+    bool safe_ok = CheckCleanCreekSafety(u.tel.on_ac_power, gpu_t, ir_t, safety_reason);
+
+    float pill_w = (cw - 32.0f - 16.0f) / 3.0f;
+    const struct { const wchar_t* k; std::wstring v; uint32_t col; } cpills[3] = {
+        {L"POWER SOURCE", u.tel.on_ac_power ? L"AC Connected (OK)" : L"Battery (Plug In AC)",
+         u.tel.on_ac_power ? palette::kGreen : palette::kAmber},
+        {L"GPU TEMP (< 65\u00B0C)",
+         gpu_t > 0 ? (std::to_wstring(gpu_t) + L"\u00B0C" + (gpu_t < 65 ? L" (OK)" : L" (Too Warm)")) : L"Idle (OK)",
+         (gpu_t < 65) ? palette::kGreen : palette::kAccentGlow},
+        {L"CHASSIS IR (< 55\u00B0C)",
+         ir_t > 0 ? (std::to_wstring(ir_t) + L"\u00B0C" + (ir_t < 55 ? L" (OK)" : L" (Too Warm)")) : L"N/A (OK)",
+         (ir_t < 55) ? palette::kGreen : palette::kAccentGlow},
+    };
+    for (int i = 0; i < 3; ++i) {
+        float px = x0 + 16.0f + static_cast<float>(i) * (pill_w + 8.0f);
+        UiRect pr = MakeRect(px, c2.top + 38.0f, px + pill_w, c2.top + 88.0f);
+        c.FillRoundRect(pr, 8.0f, palette::Hex(palette::kBgControl));
+        c.DrawTextStr(cpills[i].k, MakeRect(pr.left + 10.0f, pr.top + 5.0f, pr.right - 8.0f, pr.top + 20.0f),
+                      FontRole::Small, palette::Hex(palette::kTextDim));
+        c.DrawTextStr(cpills[i].v, MakeRect(pr.left + 10.0f, pr.top + 22.0f, pr.right - 8.0f, pr.bottom - 5.0f),
+                      FontRole::SmallBold, palette::Hex(cpills[i].col));
+    }
+
+    // Progress bar for active 15s reverse cycle
+    UiRect bar = MakeRect(x0 + 16.0f, c2.top + 102.0f, x1 - 16.0f, c2.top + 114.0f);
+    c.FillRoundRect(bar, 5.0f, palette::Hex(0x232838));
+    if (u.clean_creek_running) {
+        float prog = std::clamp(static_cast<float>(15 - u.clean_creek_remaining_sec) / 15.0f, 0.08f, 1.0f);
+        c.FillRoundRect(MakeRect(bar.left, bar.top, bar.left + (bar.right - bar.left) * prog, bar.bottom),
+                        5.0f, palette::Hex(palette::kCyan));
+    }
+
+    std::wstring cc_note = u.clean_creek_running
+                               ? L"Reverse fan cycle active. Aborts automatically if temperatures rise or AC disconnects."
+                               : (!u.bios_ready
+                                      ? L"Run as Administrator to check CleanCreek support and trigger dust cleaning."
+                                      : (cc_sup ? safety_reason : L"Your laptop BIOS does not expose reverse-fan hardware."));
+    c.DrawTextStr(cc_note, MakeRect(x0 + 16.0f, c2.bottom - 54.0f, x1 - 208.0f, c2.bottom - 14.0f),
+                  FontRole::Small, palette::Hex(palette::kTextMuted));
+
+    bool can_cc = u.clean_creek_running || (cc_sup && safe_ok);
+    c.DrawButton(ID_BTN_CLEANCREEK,
+                 MakeRect(x1 - 196.0f, c2.bottom - 48.0f, x1 - 16.0f, c2.bottom - 16.0f),
+                 u.clean_creek_running ? L"Stop Dust Clean" : L"Start 15s Dust Clean",
+                 u.clean_creek_running, st.hovered_id == ID_BTN_CLEANCREEK, can_cc,
+                 u.clean_creek_running, palette::Hex(u.clean_creek_running ? palette::kAccent : palette::kCyan));
+}
+
+void RenderPageMonitors(AppState& st, float x0, float x1) {
+    auto& c = st.canvas;
+    const auto& u = st.ui;
+    float cw = x1 - x0;
+
+    // Card 1: Connected External Monitors (DDC/CI)
+    UiRect c1 = MakeRect(x0, 62.0f, x1, 198.0f);
+    c.DrawCard(c1, L"EXTERNAL MONITORS (DDC/CI)");
+    c.DrawButton(ID_BTN_MON_SCAN,
+                 MakeRect(x1 - 134.0f, c1.top + 8.0f, x1 - 16.0f, c1.top + 30.0f),
+                 L"Scan Monitors", false, st.hovered_id == ID_BTN_MON_SCAN, true, false,
+                 palette::Hex(palette::kCyan));
+
+    const ExternalMonitorInfo* active_mon = nullptr;
+    if (!u.external_monitors.empty()) {
+        int sel = std::clamp(st.selected_mon_idx, 0, static_cast<int>(u.external_monitors.size()) - 1);
+        active_mon = &u.external_monitors[static_cast<size_t>(sel)];
+        size_t cnt = std::min<size_t>(u.external_monitors.size(), 4);
+        float mw = (cw - 32.0f - static_cast<float>(cnt - 1) * 10.0f) / static_cast<float>(cnt);
+        for (size_t i = 0; i < cnt; ++i) {
+            const auto& m = u.external_monitors[i];
+            int id = ID_MON_SELECT_BASE + static_cast<int>(i);
+            float mx = x0 + 16.0f + static_cast<float>(i) * (mw + 10.0f);
+            std::wstring sub = std::to_wstring(m.width) + L"x" + std::to_wstring(m.height) +
+                               L" @ " + std::to_wstring(m.refresh_hz) + L" Hz";
+            if (m.has_input) sub += L" \u2022 " + std::wstring(MonitorInputName(m.input_code));
+            c.DrawModeCard(id, MakeRect(mx, c1.top + 40.0f, mx + mw, c1.bottom - 14.0f),
+                           m.description, sub, sel == static_cast<int>(i),
+                           st.hovered_id == id, true, palette::Hex(palette::kCyan));
+        }
+    } else {
+        std::wstring msg = u.monitors_scanned
+                               ? L"No DDC/CI external monitor detected. Connect a monitor via HDMI, DisplayPort, or USB-C and click Scan."
+                               : L"Scanning for DDC/CI external monitors...";
+        c.DrawTextStr(msg, MakeRect(x0 + 16.0f, c1.top + 46.0f, x1 - 16.0f, c1.bottom - 14.0f),
+                      FontRole::Small, palette::Hex(palette::kTextMuted));
+    }
+
+    // Card 2: Monitor Brightness, Contrast, Color Preset & Input Source
+    UiRect c2 = MakeRect(x0, 210.0f, x1, 474.0f);
+    c.DrawCard(c2, L"MONITOR CONTROLS");
+    c.DrawTextStr(active_mon ? active_mon->description : L"No external monitor selected",
+                  MakeRect(x0 + 200.0f, c2.top + 10.0f, x1 - 16.0f, c2.top + 28.0f),
+                  FontRole::SmallBold, palette::Hex(active_mon ? palette::kCyan : palette::kTextDim),
+                  TextAlign::Trailing);
+
+    bool has_b = active_mon && active_mon->has_brightness;
+    uint32_t bval = has_b ? active_mon->brightness : 50;
+    c.DrawTextStr(L"Brightness", MakeRect(x0 + 16.0f, c2.top + 38.0f, x0 + 180.0f, c2.top + 56.0f),
+                  FontRole::BodyBold, palette::Hex(has_b ? palette::kTextPrimary : palette::kTextDim));
+    c.DrawTextStr(has_b ? (std::to_wstring(bval) + L"%") : L"-",
+                  MakeRect(x1 - 100.0f, c2.top + 38.0f, x1 - 16.0f, c2.top + 56.0f),
+                  FontRole::SmallBold, palette::Hex(has_b ? palette::kAmber : palette::kTextDim), TextAlign::Trailing);
+    c.DrawSlider(ID_SLIDER_MON_BRIGHT, MakeRect(x0 + 16.0f, c2.top + 56.0f, x1 - 16.0f, c2.top + 82.0f),
+                 static_cast<float>(bval) / 100.0f,
+                 st.hovered_id == ID_SLIDER_MON_BRIGHT, st.dragging_slider_id == ID_SLIDER_MON_BRIGHT,
+                 has_b, palette::Hex(palette::kAmber));
+
+    bool has_c = active_mon && active_mon->has_contrast;
+    uint32_t cval = has_c ? active_mon->contrast : 50;
+    c.DrawTextStr(L"Contrast", MakeRect(x0 + 16.0f, c2.top + 92.0f, x0 + 180.0f, c2.top + 110.0f),
+                  FontRole::BodyBold, palette::Hex(has_c ? palette::kTextPrimary : palette::kTextDim));
+    c.DrawTextStr(has_c ? (std::to_wstring(cval) + L"%") : L"-",
+                  MakeRect(x1 - 100.0f, c2.top + 92.0f, x1 - 16.0f, c2.top + 110.0f),
+                  FontRole::SmallBold, palette::Hex(has_c ? palette::kCyan : palette::kTextDim), TextAlign::Trailing);
+    c.DrawSlider(ID_SLIDER_MON_CONTRAST, MakeRect(x0 + 16.0f, c2.top + 110.0f, x1 - 16.0f, c2.top + 136.0f),
+                 static_cast<float>(cval) / 100.0f,
+                 st.hovered_id == ID_SLIDER_MON_CONTRAST, st.dragging_slider_id == ID_SLIDER_MON_CONTRAST,
+                 has_c, palette::Hex(palette::kCyan));
+
+    c.DrawTextStr(L"Color Preset", MakeRect(x0 + 16.0f, c2.top + 150.0f, x0 + 130.0f, c2.top + 182.0f),
+                  FontRole::SmallBold, palette::Hex(active_mon ? palette::kTextMuted : palette::kTextDim));
+    const struct { const wchar_t* lbl; uint8_t code; } presets[5] = {
+        {L"sRGB", 0x01}, {L"Warm", 0x05}, {L"Neutral", 0x06}, {L"Cool", 0x08}, {L"User", 0x0B},
+    };
+    float btn_x0 = x0 + 136.0f;
+    float btn_w = (x1 - 16.0f - btn_x0 - 32.0f) / 5.0f;
+    for (int i = 0; i < 5; ++i) {
+        int id = ID_MON_PRESET_BASE + i;
+        float bx = btn_x0 + static_cast<float>(i) * (btn_w + 8.0f);
+        bool act = active_mon && active_mon->has_preset && active_mon->preset_code == presets[i].code;
+        c.DrawButton(id, MakeRect(bx, c2.top + 152.0f, bx + btn_w, c2.top + 182.0f),
+                     presets[i].lbl, act, st.hovered_id == id, active_mon != nullptr,
+                     false, palette::Hex(palette::kCyan));
+    }
+
+    c.DrawTextStr(L"Input Source", MakeRect(x0 + 16.0f, c2.top + 200.0f, x0 + 130.0f, c2.top + 232.0f),
+                  FontRole::SmallBold, palette::Hex(active_mon ? palette::kTextMuted : palette::kTextDim));
+    const struct { const wchar_t* lbl; uint8_t code; } inputs[5] = {
+        {L"DP 1", 0x0F}, {L"DP 2", 0x10}, {L"HDMI 1", 0x11}, {L"HDMI 2", 0x12}, {L"USB-C", 0x1B},
+    };
+    for (int i = 0; i < 5; ++i) {
+        int id = ID_MON_INPUT_BASE + i;
+        float bx = btn_x0 + static_cast<float>(i) * (btn_w + 8.0f);
+        bool act = active_mon && active_mon->has_input && active_mon->input_code == inputs[i].code;
+        c.DrawButton(id, MakeRect(bx, c2.top + 202.0f, bx + btn_w, c2.top + 232.0f),
+                     inputs[i].lbl, act, st.hovered_id == id, active_mon != nullptr,
+                     false, palette::Hex(palette::kAccent));
+    }
+
+    // Card 3: Internal Panel Refresh Rate
+    UiRect c3 = MakeRect(x0, 486.0f, x1, 574.0f);
+    c.DrawCard(c3, L"INTERNAL DISPLAY REFRESH RATE");
+    if (u.disp_info.width > 0) {
+        std::wstring dstr = std::to_wstring(u.disp_info.width) + L" \u00D7 " +
+                            std::to_wstring(u.disp_info.height) + L" @ " +
+                            std::to_wstring(u.disp_info.current_hz) + L" Hz";
+        c.DrawTextStr(dstr, MakeRect(x1 - 240.0f, c3.top + 10.0f, x1 - 16.0f, c3.top + 28.0f),
+                      FontRole::SmallBold, palette::Hex(palette::kCyan), TextAlign::Trailing);
+    }
+    size_t hz_n = std::min<size_t>(u.disp_info.supported_hz.size(), 8);
+    if (hz_n > 0) {
+        float hgap = 8.0f;
+        float hw_btn = std::min(110.0f, (cw - 32.0f - hgap * (static_cast<float>(hz_n) - 1.0f)) / static_cast<float>(hz_n));
+        for (size_t i = 0; i < hz_n; ++i) {
+            uint32_t hz = u.disp_info.supported_hz[i];
+            int id = ID_HZ_BASE + static_cast<int>(i);
+            float bx = x0 + 16.0f + static_cast<float>(i) * (hw_btn + hgap);
+            c.DrawButton(id, MakeRect(bx, c3.top + 38.0f, bx + hw_btn, c3.bottom - 12.0f),
+                         std::to_wstring(hz) + L" Hz",
+                         u.disp_info.current_hz == hz, st.hovered_id == id, true, false,
+                         palette::Hex(palette::kCyan));
+        }
+    }
+}
+
 void RenderFrame(AppState& st, HDC paint_dc) {
     RECT rc{};
     GetClientRect(st.hwnd, &rc);
@@ -3128,25 +3611,50 @@ void RenderFrame(AppState& st, HDC paint_dc) {
     float x1 = W - 20.0f;
 
     const wchar_t* titles[7] = {
-        L"Dashboard", L"Performance & Fans", L"Keyboard Lighting",
-        L"Automation & HUD", L"Device Specs", L"GPU MUX", L"Settings"
+        L"Dashboard", L"Performance", L"Keyboard Lighting",
+        L"Automation & HUD", L"Device Specs", L"Displays", L"Settings"
     };
     st.canvas.DrawTextStr(titles[std::clamp(st.active_page, 0, 6)],
-                          MakeRect(x0, 14.0f, x0 + 260.0f, 52.0f),
+                          MakeRect(x0, 14.0f, x0 + 220.0f, 52.0f),
                           FontRole::PageTitle, palette::Hex(palette::kTextPrimary));
+
+    float hdr_x0 = x0 + 240.0f;
+    if (st.active_page == 1) {
+        st.canvas.DrawButton(ID_PERF_SUBTAB_0, MakeRect(x0 + 142.0f, 20.0f, x0 + 256.0f, 46.0f),
+                             L"Profiles & Fans", st.perf_subtab == 0, st.hovered_id == ID_PERF_SUBTAB_0,
+                             true, false, palette::Hex(palette::kCyan));
+        st.canvas.DrawButton(ID_PERF_SUBTAB_1, MakeRect(x0 + 264.0f, 20.0f, x0 + 404.0f, 46.0f),
+                             L"Power & CleanCreek", st.perf_subtab == 1, st.hovered_id == ID_PERF_SUBTAB_1,
+                             true, false, palette::Hex(palette::kCyan));
+        hdr_x0 = x0 + 412.0f;
+    } else if (st.active_page == 5) {
+        st.canvas.DrawButton(ID_DISP_SUBTAB_0, MakeRect(x0 + 114.0f, 20.0f, x0 + 216.0f, 46.0f),
+                             L"GPU MUX", st.disp_subtab == 0, st.hovered_id == ID_DISP_SUBTAB_0,
+                             true, false, palette::Hex(palette::kCyan));
+        st.canvas.DrawButton(ID_DISP_SUBTAB_1, MakeRect(x0 + 224.0f, 20.0f, x0 + 372.0f, 46.0f),
+                             L"External Monitors", st.disp_subtab == 1, st.hovered_id == ID_DISP_SUBTAB_1,
+                             true, false, palette::Hex(palette::kCyan));
+        hdr_x0 = x0 + 382.0f;
+    }
 
     std::wstring hw_hdr = st.ui.sys_info.model;
     if (!st.ui.sys_info.baseboard_product.empty()) hw_hdr += L"  \u2022  Board " + st.ui.sys_info.baseboard_product;
     if (!st.ui.sys_info.bios_version.empty()) hw_hdr += L"  \u2022  BIOS " + st.ui.sys_info.bios_version;
-    st.canvas.DrawTextStr(hw_hdr, MakeRect(x0 + 240.0f, 18.0f, x1, 48.0f),
+    st.canvas.DrawTextStr(hw_hdr, MakeRect(hdr_x0, 18.0f, x1, 48.0f),
                           FontRole::Small, palette::Hex(palette::kTextMuted), TextAlign::Trailing);
 
     if (st.active_page == 0) RenderPageDashboard(st, x0, x1);
-    else if (st.active_page == 1) RenderPagePerformance(st, x0, x1);
+    else if (st.active_page == 1) {
+        if (st.perf_subtab == 0) RenderPagePerformance(st, x0, x1);
+        else RenderPagePerfPower(st, x0, x1);
+    }
     else if (st.active_page == 2) RenderPageLighting(st, x0, x1);
     else if (st.active_page == 3) RenderPageAutomation(st, x0, x1);
     else if (st.active_page == 4) RenderPageDevice(st, x0, x1);
-    else if (st.active_page == 5) RenderPageGpuMux(st, x0, x1);
+    else if (st.active_page == 5) {
+        if (st.disp_subtab == 0) RenderPageGpuMux(st, x0, x1);
+        else RenderPageMonitors(st, x0, x1);
+    }
     else RenderPageSettings(st, x0, x1);
 
     st.ui.working_set_mb = ReadWorkingSetMb();
@@ -3244,6 +3752,45 @@ void UpdateSliderFromX(AppState& st, int slider_id, float dip_x, bool commit_hw)
                 PersistConfig(st);
                 SetUiStatusLocal(st, L"Animation speed: " + std::to_wstring(spd) + L"%.");
             }
+        }
+    } else if (slider_id == ID_SLIDER_PL1 || slider_id == ID_SLIDER_PL2 ||
+               slider_id == ID_SLIDER_PL4 || slider_id == ID_SLIDER_ICC) {
+        uint16_t psu = st.ui.caps.design.shipping_adapter_watts;
+        bool two_b = st.ui.caps.design.two_byte_power_limit_supported;
+        uint16_t max_pl1 = (psu >= 100) ? std::min<uint16_t>(200, static_cast<uint16_t>(psu - 30)) : 160;
+        uint16_t max_pl2 = (psu >= 100) ? std::min<uint16_t>(240, psu) : 200;
+        uint16_t max_pl4 = two_b ? 300 : 254;
+        if (slider_id == ID_SLIDER_PL1) {
+            st.cfg.bios_power.pl1_watts = static_cast<uint16_t>(std::lround(15.0f + t * static_cast<float>(max_pl1 - 15)));
+            if (st.cfg.bios_power.pl2_watts < st.cfg.bios_power.pl1_watts) st.cfg.bios_power.pl2_watts = st.cfg.bios_power.pl1_watts;
+        } else if (slider_id == ID_SLIDER_PL2) {
+            st.cfg.bios_power.pl2_watts = static_cast<uint16_t>(std::lround(25.0f + t * static_cast<float>(max_pl2 - 25)));
+            if (st.cfg.bios_power.pl1_watts > st.cfg.bios_power.pl2_watts) st.cfg.bios_power.pl1_watts = st.cfg.bios_power.pl2_watts;
+            if (st.cfg.bios_power.pl4_watts < st.cfg.bios_power.pl2_watts) st.cfg.bios_power.pl4_watts = st.cfg.bios_power.pl2_watts;
+        } else if (slider_id == ID_SLIDER_PL4) {
+            st.cfg.bios_power.pl4_watts = static_cast<uint16_t>(std::lround(60.0f + t * static_cast<float>(max_pl4 - 60)));
+        } else {
+            st.cfg.bios_power.icc_max_amps = static_cast<uint16_t>(std::lround(60.0f + t * 180.0f));
+        }
+        SanitizeBiosPowerLimits(st.cfg.bios_power, psu, two_b);
+        RequestRepaint(st);
+        if (commit_hw) PersistConfig(st);
+    } else if (slider_id == ID_SLIDER_MON_BRIGHT || slider_id == ID_SLIDER_MON_CONTRAST) {
+        if (st.ui.external_monitors.empty()) return;
+        int sel = std::clamp(st.selected_mon_idx, 0, static_cast<int>(st.ui.external_monitors.size()) - 1);
+        uint8_t pct = static_cast<uint8_t>(std::round(t * 100.0f));
+        if (slider_id == ID_SLIDER_MON_BRIGHT) {
+            st.ui.external_monitors[static_cast<size_t>(sel)].brightness = pct;
+        } else {
+            st.ui.external_monitors[static_cast<size_t>(sel)].contrast = pct;
+        }
+        RequestRepaint(st);
+        if (commit_hw) {
+            HwCmd c{};
+            c.kind = (slider_id == ID_SLIDER_MON_BRIGHT) ? HwCmdKind::SetMonitorBrightness : HwCmdKind::SetMonitorContrast;
+            c.u32_val = static_cast<uint32_t>(sel);
+            c.value = pct;
+            EnqueueCmd(st, std::move(c), true);
         }
     }
 }
@@ -3383,10 +3930,88 @@ void HandleClick(AppState& st, int id, float dip_x, float dip_y) {
         return;
     }
 
-    if (id == ID_SLIDER_FAN || id == ID_SLIDER_BRIGHT || id == ID_SLIDER_SPEED) {
+    if (id == ID_SLIDER_FAN || id == ID_SLIDER_BRIGHT || id == ID_SLIDER_SPEED ||
+        id == ID_SLIDER_PL1 || id == ID_SLIDER_PL2 || id == ID_SLIDER_PL4 || id == ID_SLIDER_ICC ||
+        id == ID_SLIDER_MON_BRIGHT || id == ID_SLIDER_MON_CONTRAST) {
         st.dragging_slider_id = id;
         SetCapture(st.hwnd);
         UpdateSliderFromX(st, id, dip_x, false);
+        return;
+    }
+
+    if (id == ID_PERF_SUBTAB_0 || id == ID_PERF_SUBTAB_1) {
+        st.perf_subtab = (id == ID_PERF_SUBTAB_1) ? 1 : 0;
+        RequestRepaint(st);
+        return;
+    }
+    if (id == ID_BTN_PWR_APPLY) {
+        PersistConfig(st);
+        SetUiStatusLocal(st, L"Writing CPU power limits to BIOS...");
+        HwCmd c{};
+        c.kind = HwCmdKind::ApplyBiosPowerLimits;
+        c.bios_power = st.cfg.bios_power;
+        EnqueueCmd(st, std::move(c), true);
+        return;
+    }
+    if (id == ID_BTN_PWR_RESET) {
+        SetUiStatusLocal(st, L"Reloading stock BIOS power limits...");
+        EnqueueCmd(st, {HwCmdKind::ResetBiosPowerLimits}, true);
+        return;
+    }
+    if (id == ID_BTN_CLEANCREEK) {
+        if (st.ui.clean_creek_running) {
+            SetUiStatusLocal(st, L"Stopping CleanCreek...");
+            EnqueueCmd(st, {HwCmdKind::StopCleanCreek}, true);
+        } else {
+            SetUiStatusLocal(st, L"Checking CleanCreek safety & starting...");
+            EnqueueCmd(st, {HwCmdKind::StartCleanCreek}, true);
+        }
+        return;
+    }
+
+    if (id == ID_DISP_SUBTAB_0 || id == ID_DISP_SUBTAB_1) {
+        st.disp_subtab = (id == ID_DISP_SUBTAB_1) ? 1 : 0;
+        if (st.disp_subtab == 1 && !st.monitors_auto_scanned) {
+            st.monitors_auto_scanned = true;
+            EnqueueCmd(st, {HwCmdKind::ScanMonitors}, true);
+        }
+        RequestRepaint(st);
+        return;
+    }
+    if (id == ID_BTN_MON_SCAN) {
+        SetUiStatusLocal(st, L"Scanning for DDC/CI external monitors...");
+        EnqueueCmd(st, {HwCmdKind::ScanMonitors}, true);
+        return;
+    }
+    if (id >= ID_MON_SELECT_BASE && id < ID_MON_SELECT_BASE + 4) {
+        st.selected_mon_idx = id - ID_MON_SELECT_BASE;
+        RequestRepaint(st);
+        return;
+    }
+    if (id >= ID_MON_PRESET_BASE && id < ID_MON_PRESET_BASE + 5 && !st.ui.external_monitors.empty()) {
+        const uint8_t codes[5] = {0x01, 0x05, 0x06, 0x08, 0x0B};
+        int idx = id - ID_MON_PRESET_BASE;
+        int sel = std::clamp(st.selected_mon_idx, 0, static_cast<int>(st.ui.external_monitors.size()) - 1);
+        HwCmd c{};
+        c.kind = HwCmdKind::SetMonitorVcp;
+        c.u32_val = static_cast<uint32_t>(sel);
+        c.value = vcp::kColorPreset;
+        c.vcp_val = codes[idx];
+        c.text = L"Monitor color preset set to " + std::wstring(MonitorColorPresetName(codes[idx])) + L".";
+        EnqueueCmd(st, std::move(c));
+        return;
+    }
+    if (id >= ID_MON_INPUT_BASE && id < ID_MON_INPUT_BASE + 5 && !st.ui.external_monitors.empty()) {
+        const uint8_t codes[5] = {0x0F, 0x10, 0x11, 0x12, 0x1B};
+        int idx = id - ID_MON_INPUT_BASE;
+        int sel = std::clamp(st.selected_mon_idx, 0, static_cast<int>(st.ui.external_monitors.size()) - 1);
+        HwCmd c{};
+        c.kind = HwCmdKind::SetMonitorVcp;
+        c.u32_val = static_cast<uint32_t>(sel);
+        c.value = vcp::kInputSource;
+        c.vcp_val = codes[idx];
+        c.text = L"Monitor input switched to " + std::wstring(MonitorInputName(codes[idx])) + L".";
+        EnqueueCmd(st, std::move(c));
         return;
     }
 

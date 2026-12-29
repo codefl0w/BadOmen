@@ -1,5 +1,6 @@
 #include "../src/automation.h"
 #include "../src/fan_curve.h"
+#include "../src/monitor_ddc.h"
 #include "../src/omen_hw.h"
 #include "../src/rgb_anim.h"
 #include "../src/telemetry.h"
@@ -300,6 +301,63 @@ int main() {
     assert(a4.change_profile && a4.target_profile == ThermalProfile::Balanced);
     assert(!auto_eng.IsGameBoostActive());
 
-    std::cout << "All BadOmen generic OMEN/Victus protocol, animation, fan curve & automation tests passed.\n";
+    // 13. BIOS Unleashed Power Limit encoders (0x20008 / 0x29 & 0x37)
+    sdd_raw[4] = 0x1B;  // bit0=SWFan, bit1=Extreme, bit4=TwoBytePL4
+    SystemDesignData sdd_2b = DecodeSystemDesignData(sdd_raw, L"8E35");
+    assert(sdd_2b.two_byte_power_limit_supported);
+
+    auto p1b = EncodePowerLimits1Byte(65, 95);
+    assert(p1b.size() == 4 && p1b[0] == 95 && p1b[1] == 65 && p1b[2] == 0xFF && p1b[3] == 0xFF);
+    auto pl4_1b = EncodePl41Byte(180);
+    assert(pl4_1b.size() == 4 && pl4_1b[0] == 0xFF && pl4_1b[1] == 0xFF && pl4_1b[2] == 180 && pl4_1b[3] == 0xFF);
+
+    auto p2b = EncodePowerLimits2Byte(110, 260);
+    assert(p2b.size() == 128 && p2b[0] == 0x20 && p2b[2] == 0xFF && p2b[3] == 0xFF);
+    assert(p2b[6] == (260 & 0xFF) && p2b[7] == (260 >> 8));
+    assert(p2b[10] == 110 && p2b[11] == 0);
+
+    auto pl4_2b = EncodePl42Byte(280);
+    assert(pl4_2b.size() == 128 && pl4_2b[0] == 0x20);
+    assert(pl4_2b[2] == (280 & 0xFF) && pl4_2b[3] == (280 >> 8));
+    assert(pl4_2b[6] == 0xFF && pl4_2b[10] == 0xFF);
+
+    auto icc_p = EncodeIccMaxPayload(180);
+    assert(icc_p.size() == 128 && icc_p[0] == 0x00 && icc_p[1] == 0x0F && icc_p[2] == 180 && icc_p[3] == 0);
+
+    BiosPowerLimits pl_lim{180, 120, 100, 300};
+    SanitizeBiosPowerLimits(pl_lim, 230, true);
+    assert(pl_lim.pl1_watts == 180 && pl_lim.pl2_watts == 180 && pl_lim.pl4_watts == 180 && pl_lim.icc_max_amps == 240);
+
+    // 14. CleanCreek Reverse-Fan encoding & safety gating
+    uint16_t cc_mask = 0;
+    bool cc_flag = false;
+    DecodeFanRoles(role_raw, &cc_flag, &cc_mask);
+    assert(cc_flag && cc_mask == 0x03);
+    auto cc_start = EncodeCleanCreekStartLevels(2, 0x01, 30);  // fan 0 reverse, fan 1 untouched
+    assert(cc_start.size() == 2 && cc_start[0] == (0x80u | 30u) && cc_start[1] == 0xFFu);
+    auto cc_stop = EncodeCleanCreekStopLevels(2, 0x01);
+    assert(cc_stop.size() == 2 && cc_stop[0] == 0x7Fu && cc_stop[1] == 0xFFu);
+
+    std::wstring cc_reason;
+    assert(CheckCleanCreekSafety(true, 50, 40, cc_reason));
+    assert(!CheckCleanCreekSafety(false, 45, 38, cc_reason));  // battery rejected
+    assert(!CheckCleanCreekSafety(true, 68, 40, cc_reason));   // warm GPU rejected
+    assert(!CheckCleanCreekSafety(true, 45, 56, cc_reason));   // warm IR rejected
+
+    // 15. External Monitor DDC/CI parser helpers
+    uint8_t vcp_in = 0;
+    assert(ParseMonitorInput(L"dp1", vcp_in) && vcp_in == 0x0F);
+    assert(ParseMonitorInput(L"HDMI2", vcp_in) && vcp_in == 0x12);
+    assert(ParseMonitorInput(L"usb-c", vcp_in) && vcp_in == 0x1B);
+    assert(!ParseMonitorInput(L"bogus", vcp_in));
+    assert(std::wstring(MonitorInputName(0x0F)) == L"DisplayPort 1");
+
+    uint8_t vcp_pr = 0;
+    assert(ParseMonitorColorPreset(L"sRGB", vcp_pr) && vcp_pr == 0x01);
+    assert(ParseMonitorColorPreset(L"warm", vcp_pr) && vcp_pr == 0x05);
+    assert(ParseMonitorColorPreset(L"cool", vcp_pr) && vcp_pr == 0x08);
+    assert(!ParseMonitorColorPreset(L"invalid", vcp_pr));
+
+    std::cout << "All BadOmen protocol, animation, fan curve, automation, power limit, CleanCreek & DDC/CI tests passed.\n";
     return 0;
 }

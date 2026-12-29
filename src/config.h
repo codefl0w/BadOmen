@@ -38,6 +38,9 @@ struct AppConfig {
     // Floating always-on-top Vitals HUD (corner: 0=TopLeft, 1=TopRight, 2=BottomLeft, 3=BottomRight)
     bool vitals_hud_enabled = false;
     uint8_t vitals_hud_corner = 1;
+
+    // BIOS Unleashed CPU power slider preferences (applied manually by user)
+    BiosPowerLimits bios_power{};
 };
 
 // Returns %APPDATA%\BadOmen\config.ini (creates directory if needed).

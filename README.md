@@ -47,6 +47,9 @@ Methods: `hpqBIOSInt0`, `hpqBIOSInt4`, `hpqBIOSInt128`, `hpqBIOSInt1024`, `hpqBI
 | Get / Set GPU Power | `0x20008` | `0x21` / `0x22` | `4` | `hpqBIOSInt4` | `{cTGP, ppab (Dynamic Boost), dState (1..5), gps}` |
 | BIOS Temp Sensors | `0x20008` | `0x23` (35) | `4` | `hpqBIOSInt4` | `in[0]`: `0`=IR/Skin, `1`=Ambient, `2`=PCH, `3`=VRM, `4`=NB Ambient -> `out[0]` deg C |
 | Power Data (PL4/TDP) | `0x20008` | `0x2A` (42) | `0` | `hpqBIOSInt128` | `[6]` PL4 watts, `[7]` Concurrent TDP watts |
+| Set Power Limits (1-Byte) | `0x20008` | `0x29` (41) | `4` | `hpqBIOSInt4` | `{pl2, pl1, pl4, concurrentTdp}` (`0xFF` leaves field unchanged) |
+| Set Power Limits / IccMax (2-Byte) | `0x20008` | `0x37` (55) | `128` | `hpqBIOSInt4` | `PL1/PL2/PL4`: `[0]=0x20`, `[2..3]=PL4 LE`, `[6..7]=PL2 LE`, `[10..11]=PL1 LE`; `IccMax`: `[0..1]={0x00, 0x0F}`, `[2..3]=Amps LE` |
+| CleanCreek Reverse Fan | `0x20008` / `0x02` | `0x2E` / `0x2C` | `128` / `4` | `hpqBIOSInt4` | Modern: `0x20008/0x2E` with `0x80 | speed` (`0x7F` stops); Legacy: `0x01/0x02 0x2C` bit 1 on `byte[3]` |
 | Thermal Throttling | `0x20008` | `0x35` (53) | `4` | `hpqBIOSInt128` | `in={0,4,0,0}` -> `out[0] != 0` throttling active |
 | Backlight Idle Control | `0x20008` | `0x31` (49) | `4` | `hpqBIOSInt4` | `in[0]`: `0`=Off, `1`=On |
 | Keyboard Lighting Type | `0x20008` | `0x2B` (43) | `0` | `hpqBIOSInt4` | `0`=None, `1/2`=4-Zone, `3`=Per-Key, `4/5`=1-Zone (Victus), `6/7`=4-Zone MCU |
@@ -86,6 +89,8 @@ Modern dark-mode **GDI+ 32-bit premultiplied ARGB** native UI with Windows 11 se
 - **Custom 5-Point Fan Curve** (`Performance` tab): Drag 5 `(°C -> %)` control points directly on the curve graph or load `Quiet` / `Balanced` / `Aggressive` presets. Uses 2 °C cool-down hysteresis + smooth ramp-down damping driving BIOS `0x20008 / 0x2E` (with 25s watchdog keepalive and automatic BIOS Auto restore on exit), plus hard thermal safety floors (`>= 86 °C` minimum `75%`, `>= 92 °C` forced `100%`).
 - **Battery / AC & Game Auto-Boost** (`Automation` tab): Instant AC/Battery detection (`WM_POWERBROADCAST`) for **Auto-Hz** (e.g., `60 Hz` on battery, `240 Hz` on AC) and **Auto-Eco on Battery** (restoring previous AC profile when plugged in). **Game Auto-Boost** scans watched `.exe` names every 4s on AC using `CreateToolhelp32Snapshot` (zero input hooks, zero DLL injection, anti-cheat safe) to switch into `Performance` or `Unleashed` and restore cleanly on exit.
 - **Floating Always-on-Top Vitals HUD** (`Automation` tab, `Dashboard` header, or Tray menu): Click-through (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) per-pixel alpha glass pill (`UpdateLayeredWindow`) displaying live CPU %, GPU °C/W, RAM %, Fan RPM, and active profile badge across 4 screen corners with zero focus steal and 0 MB backing surface when hidden.
+- **BIOS CPU Power Sliders & CleanCreek** (`Performance` -> `Power & CleanCreek` sub-tab): Direct BIOS WMI sliders for `PL1`, `PL2`, `PL4` (auto-selecting 1-byte `0x29` or 2-byte `0x37` per `SystemDesignData[4] & 0x10`) and `IccMax`, plus 15-second CleanCreek reverse-fan dust cleaning with live AC and thermal (`GPU < 65 °C`, `IR < 55 °C`) safety checks.
+- **External Monitor DDC/CI** (`Displays` -> `External Monitors` sub-tab): Dynamically loads `dxva2.dll` on demand to control brightness, contrast, color presets (`sRGB`, `Warm`, `Neutral`, `Cool`, `User`), and input source (`DP 1/2`, `HDMI 1/2`, `USB-C`) on connected external displays without Admin.
 
 **Settings & Reversible Official OMEN Hub Control**:
 - **Settings tab**: Configure **Launch on Windows boot (Elevated)**, **Close button minimizes to system tray**, **Start minimized to tray**, **Semi-transparent Acrylic UI & Fn+P overlay**, and **Disable Official OMEN Gaming Hub Background**.
@@ -116,6 +121,9 @@ Modern dark-mode **GDI+ 32-bit premultiplied ARGB** native UI with Windows 11 se
 .\build\badomen.exe sensors
 .\build\badomen.exe display get
 .\build\badomen.exe display set 60
+.\build\badomen.exe monitor list
+.\build\badomen.exe monitor brightness 0 75
+.\build\badomen.exe monitor input 0 dp1
 .\build\badomen.exe power get
 .\build\badomen.exe power set efficiency
 .\build\badomen.exe hid list
@@ -131,6 +139,10 @@ Modern dark-mode **GDI+ 32-bit premultiplied ARGB** native UI with Windows 11 se
 .\build\badomen.exe fan max on
 .\build\badomen.exe fan set 65 --keepalive
 .\build\badomen.exe fan auto
+.\build\badomen.exe powerlimit set 65 95 140 140
+.\build\badomen.exe powerlimit reset
+.\build\badomen.exe cleancreek status
+.\build\badomen.exe cleancreek start
 .\build\badomen.exe gpupower get
 .\build\badomen.exe gpupower set max
 .\build\badomen.exe gpu get

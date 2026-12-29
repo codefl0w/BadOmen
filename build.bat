@@ -21,7 +21,7 @@ if errorlevel 1 exit /b 1
 
 if not exist build mkdir build
 
-set "CORE_SRCS=src\wmi_bios.cpp src\omen_hw.cpp src\rgb_anim.cpp src\telemetry.cpp src\hid_lighting.cpp src\fan_curve.cpp src\automation.cpp src\config.cpp src\hub_control.cpp"
+set "CORE_SRCS=src\wmi_bios.cpp src\omen_hw.cpp src\rgb_anim.cpp src\telemetry.cpp src\hid_lighting.cpp src\fan_curve.cpp src\automation.cpp src\monitor_ddc.cpp src\config.cpp src\hub_control.cpp"
 set "CORE_LIBS=wbemuuid.lib ole32.lib oleaut32.lib advapi32.lib user32.lib hid.lib setupapi.lib shell32.lib"
 
 echo Building badomen.exe (CLI)...

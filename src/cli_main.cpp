@@ -1,5 +1,6 @@
 #include "hid_lighting.h"
 #include "hub_control.h"
+#include "monitor_ddc.h"
 #include "omen_hw.h"
 #include "rgb_anim.h"
 #include "telemetry.h"
@@ -67,6 +68,13 @@ void PrintUsage() {
         << L"  badomen hid list                              List USB HID LampArray & vendor RGB devices\n"
         << L"  badomen hid set <#RRGGBB> [intensity:0-255]   Set USB HID LampArray solid color (no admin)\n"
         << L"  badomen display get | set <hz>                Query or change display refresh rate (no admin)\n"
+        << L"  badomen monitor list                          List DDC/CI external monitors (no admin)\n"
+        << L"  badomen monitor brightness|contrast <idx> <0-100>  Set external monitor brightness/contrast\n"
+        << L"  badomen monitor input <idx> <dp1|dp2|hdmi1|hdmi2|usbc>\n"
+        << L"  badomen monitor preset <idx> <srgb|warm|neutral|cool|user>\n"
+        << L"  badomen powerlimit set <pl1> <pl2> [pl4] [icc] Set BIOS CPU PL1/PL2/PL4 (W) & IccMax (A) (admin)\n"
+        << L"  badomen powerlimit reset                      Reload stock BIOS power limits (admin)\n"
+        << L"  badomen cleancreek [status|start|stop]        CleanCreek reverse-fan dust cleaning (admin)\n"
         << L"  badomen power get | set <efficiency|balanced|performance>  Windows Power Mode (no admin)\n"
         << L"  badomen hub status | disable | enable         Inspect or cleanly disable/restore official OMEN Hub\n"
         << L"  badomen watch [--launch-gui]                  Watch OMEN Key / Fn+P / Fn+F4 BIOS events\n";
@@ -1352,6 +1360,226 @@ int CmdHub(const std::vector<std::wstring>& args) {
     return 2;
 }
 
+int CmdMonitor(const std::vector<std::wstring>& args) {
+    if (args.size() < 2) {
+        std::wcerr << L"Usage: badomen monitor <list|brightness|contrast|input|preset> ...\n";
+        return 2;
+    }
+    std::wstring sub = ToLower(args[1]);
+    if (sub == L"list" || sub == L"get") {
+        auto mons = EnumerateExternalMonitors();
+        if (mons.empty()) {
+            std::wcout << L"No DDC/CI external monitors detected.\n";
+            return 0;
+        }
+        for (const auto& m : mons) {
+            std::wcout << L"[" << m.index << L"] " << m.description << L" (" << m.device_name << L")";
+            if (m.width > 0) {
+                std::wcout << L"  " << m.width << L"x" << m.height << L"@" << m.refresh_hz << L"Hz";
+            }
+            std::wcout << L"\n";
+            if (m.has_brightness) std::wcout << L"    Brightness : " << m.brightness << L"%\n";
+            if (m.has_contrast)   std::wcout << L"    Contrast   : " << m.contrast << L"%\n";
+            if (m.has_input)      std::wcout << L"    Input      : " << MonitorInputName(m.input_code) << L"\n";
+            if (m.has_preset)     std::wcout << L"    Preset     : " << MonitorColorPresetName(m.preset_code) << L"\n";
+        }
+        return 0;
+    }
+
+    uint32_t idx = 0;
+    if (args.size() < 4 || !ParseUIntRange(args[2], 0, 15, idx)) {
+        std::wcerr << L"Usage: badomen monitor " << sub << L" <index> <value>\n";
+        return 2;
+    }
+    std::wstring err;
+    if (sub == L"brightness") {
+        uint32_t pct = 0;
+        if (!ParseUIntRange(args[3], 0, 100, pct)) {
+            std::wcerr << L"Brightness must be 0-100.\n";
+            return 2;
+        }
+        if (!SetExternalMonitorBrightness(idx, pct, err)) {
+            std::wcerr << L"Error: " << err << L"\n";
+            return 1;
+        }
+        std::wcout << L"Monitor [" << idx << L"] brightness set to " << pct << L"%.\n";
+        return 0;
+    }
+    if (sub == L"contrast") {
+        uint32_t pct = 0;
+        if (!ParseUIntRange(args[3], 0, 100, pct)) {
+            std::wcerr << L"Contrast must be 0-100.\n";
+            return 2;
+        }
+        if (!SetExternalMonitorContrast(idx, pct, err)) {
+            std::wcerr << L"Error: " << err << L"\n";
+            return 1;
+        }
+        std::wcout << L"Monitor [" << idx << L"] contrast set to " << pct << L"%.\n";
+        return 0;
+    }
+    if (sub == L"input") {
+        uint8_t code = 0;
+        if (!ParseMonitorInput(args[3], code)) {
+            std::wcerr << L"Unknown input '" << args[3] << L"'. Use: dp1|dp2|hdmi1|hdmi2|usbc.\n";
+            return 2;
+        }
+        if (!SetExternalMonitorVcp(idx, vcp::kInputSource, code, err)) {
+            std::wcerr << L"Error: " << err << L"\n";
+            return 1;
+        }
+        std::wcout << L"Monitor [" << idx << L"] input switched to " << MonitorInputName(code) << L".\n";
+        return 0;
+    }
+    if (sub == L"preset") {
+        uint8_t code = 0;
+        if (!ParseMonitorColorPreset(args[3], code)) {
+            std::wcerr << L"Unknown preset '" << args[3] << L"'. Use: srgb|warm|neutral|cool|user.\n";
+            return 2;
+        }
+        if (!SetExternalMonitorVcp(idx, vcp::kColorPreset, code, err)) {
+            std::wcerr << L"Error: " << err << L"\n";
+            return 1;
+        }
+        std::wcout << L"Monitor [" << idx << L"] color preset set to " << MonitorColorPresetName(code) << L".\n";
+        return 0;
+    }
+    std::wcerr << L"Unknown monitor subcommand '" << args[1] << L"'.\n";
+    return 2;
+}
+
+int CmdPowerLimit(const std::vector<std::wstring>& args) {
+    if (args.size() < 2) {
+        std::wcerr << L"Usage: badomen powerlimit <set <pl1> <pl2> [pl4] [icc] | reset>\n";
+        return 2;
+    }
+    HpWmiBios bios;
+    if (!ConnectBiosOrExplain(bios)) return 1;
+    OmenHardware hw(bios);
+    SystemInfo sys{};
+    std::wstring err;
+    QuerySystemInfo(sys, err);
+    OmenCapabilities caps{};
+    hw.ProbeCapabilities(caps, sys.baseboard_product);
+
+    std::wstring sub = ToLower(args[1]);
+    if (sub == L"reset") {
+        if (!hw.SetThermalProfile(ThermalProfile::Balanced, caps.design.thermal_policy_version, true, err)) {
+            std::wcerr << L"Error resetting stock power limits: " << err << L"\n";
+            return 1;
+        }
+        std::wcout << L"Stock BIOS power limits reloaded (Balanced profile).\n";
+        return 0;
+    }
+    if (sub == L"set" && args.size() >= 4) {
+        uint32_t pl1 = 0, pl2 = 0, pl4 = 0, icc = 0;
+        if (!ParseUIntRange(args[2], 15, 250, pl1) || !ParseUIntRange(args[3], 25, 254, pl2)) {
+            std::wcerr << L"Invalid PL1/PL2 watts.\n";
+            return 2;
+        }
+        bool has_pl4 = (args.size() >= 5 && ParseUIntRange(args[4], 60, 300, pl4));
+        bool has_icc = (args.size() >= 6 && ParseUIntRange(args[5], 60, 240, icc));
+
+        BiosPowerLimits lim{};
+        lim.pl1_watts = static_cast<uint16_t>(pl1);
+        lim.pl2_watts = static_cast<uint16_t>(pl2);
+        lim.pl4_watts = has_pl4 ? static_cast<uint16_t>(pl4) : 140;
+        lim.icc_max_amps = has_icc ? static_cast<uint16_t>(icc) : 140;
+        SanitizeBiosPowerLimits(lim, caps.design.shipping_adapter_watts, caps.design.two_byte_power_limit_supported);
+
+        if (!hw.SetCpuPowerLimits(lim.pl1_watts, lim.pl2_watts, caps.design.two_byte_power_limit_supported, err)) {
+            std::wcerr << L"Error setting PL1/PL2: " << err << L"\n";
+            return 1;
+        }
+        if (has_pl4 && !hw.SetCpuPl4(lim.pl4_watts, caps.design.two_byte_power_limit_supported, err)) {
+            std::wcerr << L"Warning: PL4 write failed: " << err << L"\n";
+        }
+        if (has_icc && !hw.SetCpuIccMax(lim.icc_max_amps, err)) {
+            std::wcerr << L"Warning: IccMax write failed: " << err << L"\n";
+        }
+        std::wcout << L"Applied BIOS CPU power limits: PL1=" << lim.pl1_watts << L"W, PL2=" << lim.pl2_watts << L"W";
+        if (has_pl4) std::wcout << L", PL4=" << lim.pl4_watts << L"W";
+        if (has_icc) std::wcout << L", IccMax=" << lim.icc_max_amps << L"A";
+        std::wcout << L".\n";
+        return 0;
+    }
+    std::wcerr << L"Usage: badomen powerlimit <set <pl1> <pl2> [pl4] [icc] | reset>\n";
+    return 2;
+}
+
+int CmdCleanCreek(const std::vector<std::wstring>& args) {
+    HpWmiBios bios;
+    if (!ConnectBiosOrExplain(bios)) return 1;
+    OmenHardware hw(bios);
+    SystemInfo sys{};
+    std::wstring err;
+    QuerySystemInfo(sys, err);
+    OmenCapabilities caps{};
+    hw.ProbeCapabilities(caps, sys.baseboard_product);
+
+    std::wstring sub = (args.size() >= 2) ? ToLower(args[1]) : L"status";
+    if (sub == L"status") {
+        std::wcout << L"CleanCreek Reverse-Fan Support:\n";
+        std::wcout << L"  Modern Reverse-Fan : "
+                   << (caps.clean_creek_supported ? (L"Yes (mask 0x" + std::to_wstring(caps.clean_creek_fan_mask) + L")") : L"No")
+                   << L"\n";
+        std::wcout << L"  Legacy CleanCreek  : " << (caps.legacy_clean_creek_supported ? L"Yes" : L"No") << L"\n";
+        return 0;
+    }
+    if (sub == L"stop") {
+        if (caps.clean_creek_supported) {
+            hw.StopModernCleanCreek(caps.fan_count, caps.clean_creek_fan_mask,
+                                    ThermalProfile::Balanced, caps.design.thermal_policy_version, err);
+        }
+        std::wcout << L"CleanCreek stopped and BIOS Auto fan curve restored.\n";
+        return 0;
+    }
+    if (sub == L"start") {
+        if (!caps.clean_creek_supported && !caps.legacy_clean_creek_supported) {
+            std::wcerr << L"CleanCreek reverse-fan cleaning is not supported by this BIOS.\n";
+            return 1;
+        }
+        CpuUsageSampler cpu;
+        NvmlMonitor nvml;
+        SystemTelemetry tel = PollSystemTelemetry(cpu, nvml);
+        BiosSensors bs = hw.GetBiosSensors();
+        std::wstring reason;
+        if (!CheckCleanCreekSafety(tel.on_ac_power, tel.nv.available ? tel.nv.temp_c : -1, bs.ir_temp_c, reason)) {
+            std::wcerr << L"Safety check blocked CleanCreek: " << reason << L"\n";
+            return 1;
+        }
+        if (caps.clean_creek_supported) {
+            if (!hw.StartModernCleanCreek(caps.fan_count, caps.clean_creek_fan_mask, 30, err)) {
+                std::wcerr << L"Error starting CleanCreek: " << err << L"\n";
+                return 1;
+            }
+            SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
+            std::wcout << L"CleanCreek reverse-fan cleaning active for 15s (Ctrl+C to abort)...\n";
+            for (int s = 15; s > 0 && !g_stop_requested.load(); --s) {
+                Sleep(1000);
+                tel = PollSystemTelemetry(cpu, nvml);
+                bs = hw.GetBiosSensors();
+                if (!CheckCleanCreekSafety(tel.on_ac_power, tel.nv.available ? tel.nv.temp_c : -1, bs.ir_temp_c, reason)) {
+                    std::wcerr << L"Safety abort: " << reason << L"\n";
+                    break;
+                }
+            }
+            hw.StopModernCleanCreek(caps.fan_count, caps.clean_creek_fan_mask,
+                                    ThermalProfile::Balanced, caps.design.thermal_policy_version, err);
+            std::wcout << L"CleanCreek complete. Fans restored to BIOS Auto.\n";
+            return 0;
+        }
+        if (!hw.TriggerLegacyCleanCreek(err)) {
+            std::wcerr << L"Error triggering legacy CleanCreek: " << err << L"\n";
+            return 1;
+        }
+        std::wcout << L"Legacy CleanCreek triggered in BIOS.\n";
+        return 0;
+    }
+    std::wcerr << L"Usage: badomen cleancreek [status|start|stop]\n";
+    return 2;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
@@ -1383,6 +1611,9 @@ int wmain(int argc, wchar_t* argv[]) {
     if (cmd == L"rgb" || cmd == L"kb" || cmd == L"keyboard") return CmdRgb(args);
     if (cmd == L"hid") return CmdHid(args);
     if (cmd == L"display" || cmd == L"hz" || cmd == L"refresh") return CmdDisplay(args);
+    if (cmd == L"monitor" || cmd == L"monitors" || cmd == L"ddc") return CmdMonitor(args);
+    if (cmd == L"powerlimit" || cmd == L"pl" || cmd == L"tdp") return CmdPowerLimit(args);
+    if (cmd == L"cleancreek" || cmd == L"dust") return CmdCleanCreek(args);
     if (cmd == L"power" || cmd == L"winpower") return CmdPower(args);
     if (cmd == L"watch" || cmd == L"omenkey") return CmdWatch(args);
 

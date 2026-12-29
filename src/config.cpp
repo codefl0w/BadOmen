@@ -114,6 +114,16 @@ bool LoadAppConfig(AppConfig& out) {
     out.vitals_hud_enabled = GetPrivateProfileIntW(L"VitalsHud", L"Enabled", 0, path.c_str()) != 0;
     out.vitals_hud_corner = static_cast<uint8_t>(std::clamp<UINT>(
         GetPrivateProfileIntW(L"VitalsHud", L"Corner", 1, path.c_str()), 0u, 3u));
+
+    // BIOS Unleashed CPU power sliders
+    out.bios_power.pl1_watts = static_cast<uint16_t>(std::clamp<UINT>(
+        GetPrivateProfileIntW(L"BiosPower", L"Pl1Watts", 65, path.c_str()), 15u, 200u));
+    out.bios_power.pl2_watts = static_cast<uint16_t>(std::clamp<UINT>(
+        GetPrivateProfileIntW(L"BiosPower", L"Pl2Watts", 95, path.c_str()), 25u, 240u));
+    out.bios_power.pl4_watts = static_cast<uint16_t>(std::clamp<UINT>(
+        GetPrivateProfileIntW(L"BiosPower", L"Pl4Watts", 140, path.c_str()), 60u, 300u));
+    out.bios_power.icc_max_amps = static_cast<uint16_t>(std::clamp<UINT>(
+        GetPrivateProfileIntW(L"BiosPower", L"IccMaxAmps", 140, path.c_str()), 60u, 240u));
     return true;
 }
 
@@ -174,6 +184,12 @@ bool SaveAppConfig(const AppConfig& cfg) {
     // Floating Vitals HUD
     write_int(L"VitalsHud", L"Enabled", cfg.vitals_hud_enabled ? 1 : 0);
     write_int(L"VitalsHud", L"Corner", cfg.vitals_hud_corner);
+
+    // BIOS Unleashed CPU power sliders
+    write_int(L"BiosPower", L"Pl1Watts", cfg.bios_power.pl1_watts);
+    write_int(L"BiosPower", L"Pl2Watts", cfg.bios_power.pl2_watts);
+    write_int(L"BiosPower", L"Pl4Watts", cfg.bios_power.pl4_watts);
+    write_int(L"BiosPower", L"IccMaxAmps", cfg.bios_power.icc_max_amps);
     return true;
 }
 

@@ -259,6 +259,7 @@ SystemDesignData DecodeSystemDesignData(const std::vector<uint8_t>& buf, const s
     out.sw_fan_control_supported = (buf[4] & 0x01u) != 0;
     out.extreme_mode_supported = (buf[4] & 0x02u) != 0;
     out.extreme_mode_unlocked = (buf[4] & 0x04u) != 0;
+    out.two_byte_power_limit_supported = (buf[4] & 0x10u) != 0;
     out.gpu_support_mask = buf[7];
     return out;
 }
@@ -334,7 +335,10 @@ std::vector<uint8_t> FanLevelsForPercent(const FanTable& table, uint8_t percent)
     return table.rows[idx].fan_levels;
 }
 
-std::vector<FanRole> DecodeFanRoles(const std::vector<uint8_t>& buf, bool* out_clean_creek) {
+std::vector<FanRole> DecodeFanRoles(
+    const std::vector<uint8_t>& buf,
+    bool* out_clean_creek,
+    uint16_t* out_clean_creek_mask) {
     std::vector<FanRole> roles;
     if (buf.size() < 4) return roles;
 
@@ -345,14 +349,123 @@ std::vector<FanRole> DecodeFanRoles(const std::vector<uint8_t>& buf, bool* out_c
         if (lo != 0) roles.push_back(static_cast<FanRole>(lo));
         if (i < 3 && hi != 0) roles.push_back(static_cast<FanRole>(hi));
     }
-    if (out_clean_creek) {
-        bool cc = false;
-        if (buf.size() >= 10) {
-            cc = (buf[8] != 0 || buf[9] != 0);
-        }
-        *out_clean_creek = cc;
+    uint16_t mask = 0;
+    if (buf.size() >= 10) {
+        mask = static_cast<uint16_t>(buf[8]) | (static_cast<uint16_t>(buf[9] & 0x3Fu) << 8);
     }
+    if (out_clean_creek_mask) *out_clean_creek_mask = mask;
+    if (out_clean_creek) *out_clean_creek = (mask != 0);
     return roles;
+}
+
+void SanitizeBiosPowerLimits(BiosPowerLimits& p, uint16_t max_psu_watts, bool two_byte_supported) {
+    uint16_t cap_pl1 = (max_psu_watts >= 100) ? std::min<uint16_t>(200, static_cast<uint16_t>(max_psu_watts - 30)) : 160;
+    uint16_t cap_pl2 = (max_psu_watts >= 100) ? std::min<uint16_t>(240, max_psu_watts) : 200;
+    uint16_t cap_pl4 = two_byte_supported ? 300 : 254;
+
+    p.pl1_watts = std::clamp<uint16_t>(p.pl1_watts, 15, cap_pl1);
+    p.pl2_watts = std::clamp<uint16_t>(p.pl2_watts, std::max<uint16_t>(25, p.pl1_watts), cap_pl2);
+    p.pl4_watts = std::clamp<uint16_t>(p.pl4_watts, std::max<uint16_t>(60, p.pl2_watts), cap_pl4);
+    p.icc_max_amps = std::clamp<uint16_t>(p.icc_max_amps, 60, 240);
+}
+
+std::vector<uint8_t> EncodePowerLimits1Byte(uint8_t pl1_watts, uint8_t pl2_watts) {
+    // Verified from PowerControlBase.SetPowerLimit (0x20008 / 0x29):
+    // byte[0] = PL2, byte[1] = PL1, byte[2] = 0xFF (skip PL4), byte[3] = 0xFF (skip concurrent TDP).
+    uint8_t p1 = std::min<uint8_t>(pl1_watts, 254);
+    uint8_t p2 = std::min<uint8_t>(pl2_watts, 254);
+    return {p2, p1, 0xFFu, 0xFFu};
+}
+
+std::vector<uint8_t> EncodePl41Byte(uint8_t pl4_watts) {
+    return {0xFFu, 0xFFu, std::min<uint8_t>(pl4_watts, 254), 0xFFu};
+}
+
+std::vector<uint8_t> EncodePowerLimits2Byte(uint16_t pl1_watts, uint16_t pl2_watts) {
+    // Verified from PowerControlBase.SetTwoBytePowerLimit (0x20008 / 0x37, 128 bytes):
+    // [0]=0x20, [2..3]=0xFFFF (skip PL4), [6..7]=PL2 LE, [10..11]=PL1 LE.
+    std::vector<uint8_t> buf(128, 0);
+    buf[0] = 0x20u;
+    buf[1] = 0x00u;
+    buf[2] = 0xFFu;
+    buf[3] = 0xFFu;
+    buf[6] = static_cast<uint8_t>(pl2_watts & 0xFFu);
+    buf[7] = static_cast<uint8_t>((pl2_watts >> 8) & 0xFFu);
+    buf[10] = static_cast<uint8_t>(pl1_watts & 0xFFu);
+    buf[11] = static_cast<uint8_t>((pl1_watts >> 8) & 0xFFu);
+    return buf;
+}
+
+std::vector<uint8_t> EncodePl42Byte(uint16_t pl4_watts) {
+    // Verified from PowerControlBase.SetPL4 (0x20008 / 0x37, 128 bytes):
+    // [0]=0x20, [2..3]=PL4 LE, [6..7]=0xFFFF (skip PL2), [10..11]=0xFFFF (skip PL1).
+    std::vector<uint8_t> buf(128, 0);
+    buf[0] = 0x20u;
+    buf[1] = 0x00u;
+    buf[2] = static_cast<uint8_t>(pl4_watts & 0xFFu);
+    buf[3] = static_cast<uint8_t>((pl4_watts >> 8) & 0xFFu);
+    buf[6] = 0xFFu;
+    buf[7] = 0xFFu;
+    buf[10] = 0xFFu;
+    buf[11] = 0xFFu;
+    return buf;
+}
+
+std::vector<uint8_t> EncodeIccMaxPayload(uint16_t icc_amps) {
+    // Verified from PerformanceControlHelper.SetIccMaxByWmi (0x20008 / 0x37, 128 bytes):
+    // [0]=0x00, [1]=0x0F, [2..3]=icc_amps LE.
+    std::vector<uint8_t> buf(128, 0);
+    buf[0] = 0x00u;
+    buf[1] = 0x0Fu;
+    buf[2] = static_cast<uint8_t>(icc_amps & 0xFFu);
+    buf[3] = static_cast<uint8_t>((icc_amps >> 8) & 0xFFu);
+    return buf;
+}
+
+std::vector<uint8_t> EncodeCleanCreekStartLevels(uint8_t fan_count, uint16_t cc_mask, uint8_t speed_100rpm) {
+    // Verified from AdaptivePowerControlV1.ProcessCleanCreek:
+    // bit 7 (0x80) requests reverse spin on supported fans; 0xFF leaves unsupported fans untouched.
+    uint8_t n = std::clamp<uint8_t>(fan_count == 0 ? 2 : fan_count, 1, 4);
+    uint8_t spd = std::clamp<uint8_t>(speed_100rpm, 15, 45);
+    std::vector<uint8_t> lvls(n, 0xFFu);
+    for (uint8_t i = 0; i < n; ++i) {
+        if ((cc_mask & (1u << i)) != 0) {
+            lvls[i] = static_cast<uint8_t>(0x80u | spd);
+        }
+    }
+    return lvls;
+}
+
+std::vector<uint8_t> EncodeCleanCreekStopLevels(uint8_t fan_count, uint16_t cc_mask) {
+    // Verified from AdaptivePowerControlV1.RestoreFanSpeedForCleanCreek:
+    // 0x7F clears reverse mode on supported fans; 0xFF leaves unsupported fans untouched.
+    uint8_t n = std::clamp<uint8_t>(fan_count == 0 ? 2 : fan_count, 1, 4);
+    std::vector<uint8_t> lvls(n, 0xFFu);
+    for (uint8_t i = 0; i < n; ++i) {
+        if ((cc_mask & (1u << i)) != 0) {
+            lvls[i] = 0x7Fu;
+        }
+    }
+    return lvls;
+}
+
+bool CheckCleanCreekSafety(bool on_ac_power, int gpu_temp_c, int ir_temp_c, std::wstring& out_reason) {
+    if (!on_ac_power) {
+        out_reason = L"Plug in AC power before running CleanCreek reverse-fan cleaning.";
+        return false;
+    }
+    if (gpu_temp_c >= 65) {
+        out_reason = L"GPU temperature (" + std::to_wstring(gpu_temp_c) +
+                     L"\u00B0C) is too warm (must be < 65\u00B0C).";
+        return false;
+    }
+    if (ir_temp_c >= 55) {
+        out_reason = L"Chassis IR sensor (" + std::to_wstring(ir_temp_c) +
+                     L"\u00B0C) is too warm (must be < 55\u00B0C).";
+        return false;
+    }
+    out_reason = L"Ready (AC connected, thermals cool)";
+    return true;
 }
 
 bool DecodeFourZoneBuffer(const std::vector<uint8_t>& buf, FourZoneColors& out) {
@@ -436,7 +549,10 @@ void OmenHardware::ProbeCapabilities(OmenCapabilities& out, const std::wstring& 
     if (GetFanCountAndProtection(out.fan_count, ocp, otp, err) && out.fan_count == 0) {
         out.fan_count = 0;
     }
-    GetFanRoles(out.fan_roles, out.clean_creek_supported, err);
+    GetFanRoles(out.fan_roles, out.clean_creek_supported, err, &out.clean_creek_fan_mask);
+    if (!out.clean_creek_supported) {
+        IsLegacyCleanCreekSupported(out.legacy_clean_creek_supported, err);
+    }
     if (GetFanTable(out.fan_table, err) && out.fan_table.valid()) {
         if (out.fan_count == 0) out.fan_count = out.fan_table.num_fans;
         out.sw_fan_control_supported = true;
@@ -616,9 +732,14 @@ bool OmenHardware::GetFanCountAndProtection(
     return true;
 }
 
-bool OmenHardware::GetFanRoles(std::vector<FanRole>& out_roles, bool& out_clean_creek, std::wstring& err) {
+bool OmenHardware::GetFanRoles(
+    std::vector<FanRole>& out_roles,
+    bool& out_clean_creek,
+    std::wstring& err,
+    uint16_t* out_clean_creek_mask) {
     out_roles.clear();
     out_clean_creek = false;
+    if (out_clean_creek_mask) *out_clean_creek_mask = 0;
     std::vector<uint8_t> zeros(4, 0);
     WmiBiosResult res = bios_.Execute(
         wmi_cmd::kGamingControl, wmi_cmd::kTypeGetFanType, zeros, 128);
@@ -626,7 +747,7 @@ bool OmenHardware::GetFanRoles(std::vector<FanRole>& out_roles, bool& out_clean_
         err = res.error_message;
         return false;
     }
-    out_roles = DecodeFanRoles(res.data, &out_clean_creek);
+    out_roles = DecodeFanRoles(res.data, &out_clean_creek, out_clean_creek_mask);
     return !out_roles.empty();
 }
 
@@ -730,6 +851,127 @@ bool OmenHardware::SetFanAuto(ThermalProfile profile, ThermalPolicyVersion ver, 
     std::wstring rst_err;
     SetFanLevels({0, 0}, rst_err);
     return SetThermalProfile(profile, ver, true, err);
+}
+
+bool OmenHardware::IsLegacyCleanCreekSupported(bool& out_supported, std::wstring& err) {
+    out_supported = false;
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kBiosConfigRead, wmi_cmd::kTypeLegacyCleanCreek, {}, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    if (!res.data.empty()) {
+        out_supported = (res.data[0] & 0x20u) != 0;
+    }
+    return true;
+}
+
+bool OmenHardware::TriggerLegacyCleanCreek(std::wstring& err) {
+    WmiBiosResult cur = bios_.Execute(
+        wmi_cmd::kBiosConfigRead, wmi_cmd::kTypeLegacyCleanCreek, {}, 4);
+    if (!cur.ok() || cur.data.size() < 4) {
+        err = cur.ok() ? L"Legacy CleanCreek payload too short." : cur.error_message;
+        return false;
+    }
+    std::vector<uint8_t> payload(cur.data.begin(), cur.data.begin() + 4);
+    // Verified from PerformanceControlHelper.TriggerLegacyCleanCreek:
+    // set bit 1 (0x02) for immediate trigger and clear bit 7 (0x7F).
+    payload[3] = static_cast<uint8_t>((payload[3] | 0x02u) & 0x7Fu);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kBiosConfigWrite, wmi_cmd::kTypeLegacyCleanCreek, payload, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    return true;
+}
+
+bool OmenHardware::StartModernCleanCreek(
+    uint8_t fan_count,
+    uint16_t cc_mask,
+    uint8_t speed_100rpm,
+    std::wstring& err) {
+    if (cc_mask == 0) {
+        err = L"No reverse-capable fans reported by BIOS.";
+        return false;
+    }
+    std::wstring max_err;
+    SetMaxFan(false, max_err);
+    std::vector<uint8_t> lvls = EncodeCleanCreekStartLevels(fan_count, cc_mask, speed_100rpm);
+    return SetFanLevels(lvls, err);
+}
+
+bool OmenHardware::StopModernCleanCreek(
+    uint8_t fan_count,
+    uint16_t cc_mask,
+    ThermalProfile profile,
+    ThermalPolicyVersion ver,
+    std::wstring& err) {
+    if (cc_mask != 0) {
+        std::wstring stop_err;
+        std::vector<uint8_t> lvls = EncodeCleanCreekStopLevels(fan_count, cc_mask);
+        SetFanLevels(lvls, stop_err);
+    }
+    return SetFanAuto(profile, ver, err);
+}
+
+bool OmenHardware::SetCpuPowerLimits(
+    uint16_t pl1_watts,
+    uint16_t pl2_watts,
+    bool use_two_byte,
+    std::wstring& err) {
+    if (use_two_byte || pl1_watts > 254 || pl2_watts > 254) {
+        std::vector<uint8_t> payload = EncodePowerLimits2Byte(pl1_watts, pl2_watts);
+        WmiBiosResult res = bios_.Execute(
+            wmi_cmd::kGamingControl, wmi_cmd::kTypeSetPowerLimitExt, payload, 4);
+        if (!res.ok()) {
+            err = res.error_message;
+            return false;
+        }
+        return true;
+    }
+    std::vector<uint8_t> payload = EncodePowerLimits1Byte(
+        static_cast<uint8_t>(pl1_watts), static_cast<uint8_t>(pl2_watts));
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeSetPowerLimit, payload, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    return true;
+}
+
+bool OmenHardware::SetCpuPl4(uint16_t pl4_watts, bool use_two_byte, std::wstring& err) {
+    if (use_two_byte || pl4_watts > 254) {
+        std::vector<uint8_t> payload = EncodePl42Byte(pl4_watts);
+        WmiBiosResult res = bios_.Execute(
+            wmi_cmd::kGamingControl, wmi_cmd::kTypeSetPowerLimitExt, payload, 4);
+        if (!res.ok()) {
+            err = res.error_message;
+            return false;
+        }
+        return true;
+    }
+    std::vector<uint8_t> payload = EncodePl41Byte(static_cast<uint8_t>(pl4_watts));
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeSetPowerLimit, payload, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    return true;
+}
+
+bool OmenHardware::SetCpuIccMax(uint16_t icc_amps, std::wstring& err) {
+    std::vector<uint8_t> payload = EncodeIccMaxPayload(icc_amps);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeSetPowerLimitExt, payload, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    return true;
 }
 
 bool OmenHardware::GetGpuPower(GpuPowerState& out_state, std::wstring& err) {
