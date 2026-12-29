@@ -492,7 +492,6 @@ void QuitApp(AppState& st) {
 
 // ============================================================================
 // Background Worker #1: Hardware I/O, Telemetry, Animations & Fan Keepalive
-// (Runs on dedicated COM MTA thread — UI thread NEVER blocks on WMI/NVML/schtasks!)
 // ============================================================================
 
 void HardwareWorkerMain(AppState* st) {
@@ -1957,7 +1956,7 @@ void ShowTrayContextMenu(AppState& st) {
 }
 
 // ============================================================================
-// Pure Instant Rendering (Reads UI-Thread Snapshot Only — Zero Blocking I/O!)
+// Rendering
 // ============================================================================
 
 void RenderSidebar(AppState& st, float H) {
@@ -2066,7 +2065,7 @@ void RenderPageDashboard(AppState& st, float x0, float x1) {
                        std::to_wstring(u.bios_sensors.ir_temp_c) + L"\u00B0C", L"CHASSIS", L"BIOS IR Sensor");
     } else {
         c.DrawArcGauge(x0 + col_w * 1.5f, cy, rad, 0.0f, palette::Hex(palette::kTextDim),
-                       L"\u2014", L"GPU", L"dGPU Inactive");
+                       L"-", L"GPU", L"dGPU Inactive");
     }
 
     std::wstring ram_sub = FormatFloat1(static_cast<double>(u.tel.ram_used_mb) / 1024.0) + L" / " +
@@ -2091,7 +2090,7 @@ void RenderPageDashboard(AppState& st, float x0, float x1) {
                        fcol, std::to_wstring(max_rpm), L"FAN RPM", fsub);
     } else {
         c.DrawArcGauge(x0 + col_w * 3.5f, cy, rad, 0.0f, palette::Hex(palette::kTextDim),
-                       L"\u2014", L"FAN RPM", u.bios_ready ? L"Idle / 0 RPM" : L"Admin required");
+                       L"-", L"FAN RPM", u.bios_ready ? L"Idle / 0 RPM" : L"Admin required");
     }
 
     UiRect c2 = MakeRect(x0, 236.0f, x1, 336.0f);
@@ -2430,8 +2429,8 @@ void RenderPageAutomation(AppState& st, float x0, float x1) {
     uint32_t ac_hz = ResolveAcRefreshHz(u.disp_info.supported_hz, ac.ac_refresh_hz, 0);
     std::wstring hz_desc = L"Automatically drops refresh rate on battery and restores max Hz on AC";
     if (dc_hz > 0 && ac_hz > 0) {
-        hz_desc = L"Switches to " + std::to_wstring(dc_hz) + L" Hz on Battery and restores " +
-                  std::to_wstring(ac_hz) + L" Hz on AC (instant on plug/unplug)";
+        hz_desc = L"Switches to " + std::to_wstring(dc_hz) + L" Hz on battery and restores " +
+                  std::to_wstring(ac_hz) + L" Hz on AC";
     }
 
     auto draw_row = [&](float ry, int toggle_id, const wchar_t* title, const std::wstring& desc,
@@ -2461,7 +2460,7 @@ void RenderPageAutomation(AppState& st, float x0, float x1) {
 
     // Card 2: Game Auto-Boost
     UiRect c2 = MakeRect(x0, 208.0f, x1, 410.0f);
-    c.DrawCard(c2, L"GAME AUTO-BOOST (ZERO HOOKS / ANTI-CHEAT SAFE)");
+    c.DrawCard(c2, L"GAME AUTO-BOOST");
 
     auto watch_list = ParseExeWatchList(ac.game_boost_exes);
     std::wstring gb_badge = u.auto_game_boost_active
@@ -2477,7 +2476,7 @@ void RenderPageAutomation(AppState& st, float x0, float x1) {
 
     draw_row(c2.top + 34.0f, ID_TOGGLE_GAME_BOOST,
              L"Auto-boost Thermal Profile When Game Launches",
-             L"Uses lightweight 4s process snapshot on AC only \u2022 restores prior profile on exit",
+             L"Switches profile while a listed game runs on AC and restores on exit",
              ac.game_boost_enabled, u.bios_ready, true);
 
     c.DrawTextStr(L"Boost Target Profile",
@@ -2520,7 +2519,7 @@ void RenderPageAutomation(AppState& st, float x0, float x1) {
     const wchar_t* corner_names[4] = {L"Top-Left", L"Top-Right", L"Bottom-Left", L"Bottom-Right"};
     std::wstring hud_badge = st.cfg.vitals_hud_enabled
                                  ? (L"Visible (" + std::wstring(corner_names[std::clamp<uint8_t>(st.cfg.vitals_hud_corner, 0, 3)]) + L")")
-                                 : L"Hidden (0 MB surface)";
+                                 : L"Hidden";
     c.DrawTextStr(hud_badge, MakeRect(x0 + 280.0f, c3.top + 10.0f, x1 - 16.0f, c3.top + 28.0f),
                   FontRole::SmallBold,
                   palette::Hex(st.cfg.vitals_hud_enabled ? palette::kGreen : palette::kTextDim),
@@ -2528,7 +2527,7 @@ void RenderPageAutomation(AppState& st, float x0, float x1) {
 
     draw_row(c3.top + 34.0f, ID_TOGGLE_VITALS_HUD,
              L"Show Compact Click-Through Vitals Overlay",
-             L"Per-pixel alpha bar showing CPU, GPU temp/watts, RAM, Fan RPM & Profile \u2022 zero focus steal",
+             L"Compact overlay showing CPU, GPU, RAM, Fan RPM, and active profile",
              st.cfg.vitals_hud_enabled, true, true);
 
     c.DrawTextStr(L"Screen Corner",
@@ -2698,7 +2697,7 @@ void RenderPageDevice(AppState& st, float x0, float x1) {
 
     const struct { const wchar_t* k; std::wstring v; } cpu_pills[4] = {
         {L"CORES / THREADS", std::to_wstring(u.sys_info.cpu_cores) + L"C / " + std::to_wstring(u.sys_info.cpu_threads) + L"T"},
-        {L"BASE CLOCK", u.sys_info.cpu_max_mhz > 0 ? (FormatFloat1(u.sys_info.cpu_max_mhz / 1000.0) + L" GHz") : L"\u2014"},
+        {L"BASE CLOCK", u.sys_info.cpu_max_mhz > 0 ? (FormatFloat1(u.sys_info.cpu_max_mhz / 1000.0) + L" GHz") : L"-"},
         {L"L2 CACHE", u.sys_info.cpu_l2_kb >= 1024 ? (std::to_wstring(u.sys_info.cpu_l2_kb / 1024) + L" MB") : (std::to_wstring(u.sys_info.cpu_l2_kb) + L" KB")},
         {L"L3 CACHE", u.sys_info.cpu_l3_kb >= 1024 ? (std::to_wstring(u.sys_info.cpu_l3_kb / 1024) + L" MB") : (std::to_wstring(u.sys_info.cpu_l3_kb) + L" KB")},
     };
@@ -2925,7 +2924,7 @@ void RenderPageGpuMux(AppState& st, float x0, float x1) {
                  L"Apply GPU Mode", false, st.hovered_id == ID_BTN_GPU_APPLY,
                  can_apply_gpu, true);
 
-    UiRect c2 = MakeRect(x0, 282.0f, x1, 566.0f);
+    UiRect c2 = MakeRect(x0, 282.0f, x1, 524.0f);
     c.DrawCard(c2, L"DETECTED BIOS & HID CAPABILITIES");
 
     float mid = x0 + cw * 0.5f;
@@ -2964,10 +2963,6 @@ void RenderPageGpuMux(AppState& st, float x0, float x1) {
     draw_kv(mid + 6.0f, c2.top + 114.0f, colw, L"Hotkeys", L"OMEN Key, Fn+P, Fn+F4");
     draw_kv(mid + 6.0f, c2.top + 150.0f, colw, L"Design PSU", psu_s);
     draw_kv(mid + 6.0f, c2.top + 186.0f, colw, L"SKU / Board", u.sys_info.sku + L" / " + u.sys_info.baseboard_product);
-
-    c.DrawTextStr(L"Direct HP ACPI BIOS WMI (root\\wmi -> hpqBIntM / hpqBEvnt) and standard Windows APIs \u2014 zero custom kernel drivers.",
-                  MakeRect(x0 + 16.0f, c2.bottom - 40.0f, x1 - 16.0f, c2.bottom - 12.0f),
-                  FontRole::Small, palette::Hex(palette::kTextDim));
 }
 
 void RenderPageSettings(AppState& st, float x0, float x1) {
@@ -2995,13 +2990,13 @@ void RenderPageSettings(AppState& st, float x0, float x1) {
     draw_setting_row(c1.top + 34.0f, ID_TOGGLE_AUTOSTART,
                      L"Launch on Windows boot (Elevated)",
                      IsProcessElevated()
-                         ? L"Starts silently in system tray at logon via Task Scheduler (zero UAC prompt)"
-                         : L"Requires Admin \u2022 Click Elevate to enable silent elevated logon startup",
+                         ? L"Starts silently in the system tray at logon"
+                         : L"Requires Admin \u2022 Click Elevate to enable logon startup",
                      u.autostart_enabled, IsProcessElevated(), true);
 
     draw_setting_row(c1.top + 80.0f, ID_TOGGLE_CLOSE_TRAY,
                      L"Close button minimizes to system tray",
-                     L"Keeps Thermal Vitals, Fn+P switcher & fan keepalive running in background (~1.5 MB RAM)",
+                     L"Keeps lighting, Fn+P switcher, and fan control running in the background",
                      st.cfg.close_to_tray, true, true);
 
     draw_setting_row(c1.top + 126.0f, ID_TOGGLE_START_MIN,
@@ -3011,7 +3006,7 @@ void RenderPageSettings(AppState& st, float x0, float x1) {
 
     draw_setting_row(c1.top + 172.0f, ID_TOGGLE_TRANSLUCENT,
                      L"Semi-transparent Acrylic UI & Fn+P overlay",
-                     L"Uses Windows 11 frosted glass without GPU/D3D11 memory bloat",
+                     L"Windows 11 translucent Acrylic backdrop",
                      st.cfg.translucent_ui, true, false);
 
     UiRect c2 = MakeRect(x0, 288.0f, x1, 456.0f);
@@ -3032,7 +3027,7 @@ void RenderPageSettings(AppState& st, float x0, float x1) {
     c.DrawTextStr(L"Stops OmenCommandCenterBackground, HPOmenCap service & OMEN tasks so OMEN Key and Fn+P",
                   MakeRect(x0 + 16.0f, c2.top + 56.0f, x1 - 76.0f, c2.top + 73.0f),
                   FontRole::Small, palette::Hex(palette::kTextMuted));
-    c.DrawTextStr(L"trigger only BadOmen. Zero files removed \u2022 toggle off anytime to restore original state.",
+    c.DrawTextStr(L"trigger only BadOmen. Toggle off anytime to restore.",
                   MakeRect(x0 + 16.0f, c2.top + 72.0f, x1 - 76.0f, c2.top + 89.0f),
                   FontRole::Small, palette::Hex(palette::kTextDim));
     c.DrawToggle(ID_TOGGLE_DISABLE_HUB,
@@ -3450,7 +3445,7 @@ void HandleClick(AppState& st, int id, float dip_x, float dip_y) {
         st.cfg.automation.game_boost_enabled = !st.cfg.automation.game_boost_enabled;
         DispatchAutomationConfig(st);
         SetUiStatusLocal(st, st.cfg.automation.game_boost_enabled
-                                 ? L"Game Auto-Boost enabled (4s zero-hook scan on AC)."
+                                 ? L"Game Auto-Boost enabled."
                                  : L"Game Auto-Boost disabled.");
         return;
     }

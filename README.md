@@ -4,7 +4,7 @@ Lightweight, generic native C++20 replacement for HP OMEN Gaming Hub for **HP OM
 No WebView2, no Electron, no .NET runtime, no telemetry, and no custom kernel drivers.
 
 - **Binary size**: ~350–450 KB (`build\badomen.exe` CLI / `build\badomen-gui.exe` lightweight GDI+ 32-bit ARGB resident tray GUI)
-- **RAM & thread footprint**: **~0.5–1.5 MB** working set resident in the system tray (releases backing DIB and trims working set when hidden); **~51 MB** working set / **~30 MB** private memory and **~9 threads** while UI open (including NVIDIA `nvml.dll` for live GPU telemetry; zero D3D11/DXGI/Direct2D/WARP GPU driver bloat — OMEN Gaming Hub idles at **700+ MB**)
+- **RAM & thread footprint**: **~0.5–1.5 MB** working set resident in the system tray (releases backing DIB and trims working set when hidden); **~51 MB** working set / **~30 MB** private memory and **~9 threads** while UI open (including NVIDIA `nvml.dll` for live GPU telemetry; zero D3D11/DXGI/Direct2D/WARP GPU driver bloat - OMEN Gaming Hub idles at **700+ MB**)
 - **Non-blocking multi-threaded architecture**: UI thread runs zero WMI/BIOS/NVML/HID/`schtasks.exe` calls; dedicated async `HardwareWorker` thread + blocking `hpqBEvnt` `BiosEventWorker` thread with cached WMI method handles and smart off-tab BIOS polling throttling
 
 ---
@@ -99,14 +99,14 @@ Modern dark-mode **GDI+ 32-bit premultiplied ARGB** native UI with Windows 11 se
 - **Persistent Settings**: saves and auto-restores your lighting effect, speed, direction, zone colors, brightness, thermal profile, and Windows Power Mode sync in `%APPDATA%\BadOmen\config.ini`.
 
 **Keyboard Lighting Animations** (works on 4-Zone WMI, 1-Zone Victus WMI, and USB HID LampArray keyboards, with live interactive keycap preview):
-- `Rainbow Wave` — smooth HSV rainbow flowing across physical `Left -> WASD -> Center -> Right` coordinates
-- `Breathing` — perceptual gamma-eased pulse of your current zone palette
-- `Color Cycle` — synchronized full-spectrum morph
-- `Scanner` — Larson/Knight-Rider glowing beam sweeping back and forth (uses WASD color, defaults to OMEN Red)
-- `Fire` — organic flickering ember palette across zones
-- `Cyber Wave` — neon Cyan / Violet / Magenta / Gold gradient wave
-- `Starlight` — twinkling starfield over deep indigo
-- `Thermal Vitals` — live temperature-reactive lighting (reads NVIDIA NVML or BIOS sensor: Blue `<45 C` -> Cyan -> Green -> Amber -> pulsing OMEN Red `>=88 C`)
+- `Rainbow Wave` - smooth HSV rainbow flowing across physical `Left -> WASD -> Center -> Right` coordinates
+- `Breathing` - perceptual gamma-eased pulse of your current zone palette
+- `Color Cycle` - synchronized full-spectrum morph
+- `Scanner` - Larson/Knight-Rider glowing beam sweeping back and forth (uses WASD color, defaults to OMEN Red)
+- `Fire` - organic flickering ember palette across zones
+- `Cyber Wave` - neon Cyan / Violet / Magenta / Gold gradient wave
+- `Starlight` - twinkling starfield over deep indigo
+- `Thermal Vitals` - live temperature-reactive lighting (reads NVIDIA NVML or BIOS sensor: Blue `<45 C` -> Cyan -> Green -> Amber -> pulsing OMEN Red `>=88 C`)
 
 ### CLI (`build\badomen.exe`)
 
