@@ -1,0 +1,96 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace badomen {
+
+// Generic OS, display, power-mode, and NVIDIA NVML telemetry/controls.
+// All functions work without Administrator privileges and across any OMEN/Victus model.
+
+enum class WinPowerOverlay : uint8_t {
+    BestEfficiency = 0,
+    Balanced = 1,
+    BestPerformance = 2,
+    Unknown = 0xFF,
+};
+
+struct NvidiaTelemetry {
+    bool available = false;
+    std::wstring name;
+    std::wstring driver_version;
+    int temp_c = -1;
+    int gpu_util_pct = -1;
+    int mem_util_pct = -1;
+    double power_watts = -1.0;
+    double power_limit_watts = -1.0;
+    int core_clock_mhz = -1;
+    int mem_clock_mhz = -1;
+    uint64_t vram_used_mb = 0;
+    uint64_t vram_total_mb = 0;
+};
+
+struct SystemTelemetry {
+    double cpu_usage_pct = -1.0;
+    uint64_t ram_used_mb = 0;
+    uint64_t ram_total_mb = 0;
+    int ram_load_pct = 0;
+    bool on_ac_power = true;
+    int battery_pct = -1;  // -1 if no battery (desktop)
+    bool battery_charging = false;
+    NvidiaTelemetry nv{};
+};
+
+struct DisplayModeInfo {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t current_hz = 0;
+    std::vector<uint32_t> supported_hz;  // sorted ascending at current resolution
+};
+
+// Dynamic NVIDIA NVML reader (loads nvml.dll at runtime if present).
+class NvmlMonitor {
+public:
+    NvmlMonitor();
+    ~NvmlMonitor();
+
+    NvmlMonitor(const NvmlMonitor&) = delete;
+    NvmlMonitor& operator=(const NvmlMonitor&) = delete;
+
+    bool Available() const { return ready_; }
+    bool Poll(NvidiaTelemetry& out);
+
+private:
+    void* dll_ = nullptr;
+    void* device_ = nullptr;
+    bool ready_ = false;
+};
+
+// Stateful CPU usage sampler using GetSystemTimes().
+class CpuUsageSampler {
+public:
+    CpuUsageSampler();
+    double Sample();
+
+private:
+    uint64_t prev_idle_ = 0;
+    uint64_t prev_kernel_ = 0;
+    uint64_t prev_user_ = 0;
+    bool has_prev_ = false;
+};
+
+// Samples CPU, RAM, battery, and (if available) NVIDIA GPU metrics.
+SystemTelemetry PollSystemTelemetry(CpuUsageSampler& cpu, NvmlMonitor& nvml);
+
+// Primary display refresh rate queries & switching (ChangeDisplaySettingsExW).
+bool QueryPrimaryDisplayMode(DisplayModeInfo& out);
+bool SetPrimaryDisplayRefreshRate(uint32_t hz, std::wstring& err);
+
+// Windows 10/11 Power Mode overlay (Best Efficiency / Balanced / Best Performance).
+const wchar_t* WinPowerOverlayName(WinPowerOverlay mode);
+bool ParseWinPowerOverlay(const std::wstring& text, WinPowerOverlay& out);
+bool GetWinPowerOverlay(WinPowerOverlay& out);
+bool SetWinPowerOverlay(WinPowerOverlay mode, std::wstring& err);
+
+}  // namespace badomen

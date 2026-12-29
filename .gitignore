@@ -1,0 +1,27 @@
+# Build outputs
+build/
+out/
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.idb
+
+# Visual Studio / CMake / IDE
+.vs/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+*.sln
+*.vcxproj*
+*.user
+*.suo
+
+# Local user config & temporary captures
+*.ini
+*.log
+*.png

@@ -1,0 +1,960 @@
+#include "omen_hw.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cwctype>
+
+namespace badomen {
+
+namespace {
+
+std::wstring ToLower(std::wstring s) {
+    for (wchar_t& ch : s) {
+        ch = static_cast<wchar_t>(towlower(ch));
+    }
+    return s;
+}
+
+std::wstring ToUpper(std::wstring s) {
+    for (wchar_t& ch : s) {
+        ch = static_cast<wchar_t>(towupper(ch));
+    }
+    return s;
+}
+
+int HexNibble(wchar_t ch) {
+    if (ch >= L'0' && ch <= L'9') return ch - L'0';
+    if (ch >= L'a' && ch <= L'f') return 10 + (ch - L'a');
+    if (ch >= L'A' && ch <= L'F') return 10 + (ch - L'A');
+    return -1;
+}
+
+// 2020 OMEN/Victus board IDs that HP explicitly forces to ThermalPolicyVersion::V0.
+bool IsForcedV0Board(const std::wstring& board_id) {
+    std::wstring id = ToUpper(board_id);
+    return id == L"8607" || id == L"8746" || id == L"8747" ||
+           id == L"8748" || id == L"8749" || id == L"874A";
+}
+
+}  // namespace
+
+const wchar_t* GpuModeName(GpuMode mode) {
+    switch (mode) {
+        case GpuMode::Hybrid:   return L"Hybrid";
+        case GpuMode::Discrete: return L"Discrete";
+        case GpuMode::Optimus:  return L"Optimus";
+        case GpuMode::Uma:      return L"UMA";
+        default:                return L"Unknown";
+    }
+}
+
+const wchar_t* GpuModeDescription(GpuMode mode) {
+    switch (mode) {
+        case GpuMode::Hybrid:
+            return L"Hybrid (iGPU + dGPU dynamic offload)";
+        case GpuMode::Discrete:
+            return L"Discrete (Dedicated GPU drives internal panel directly)";
+        case GpuMode::Optimus:
+            return L"Optimus / DDS (NVIDIA Advanced Optimus)";
+        case GpuMode::Uma:
+            return L"UMA / Eco (Integrated GPU only, dGPU off)";
+        default:
+            return L"Unknown";
+    }
+}
+
+bool ParseGpuMode(const std::wstring& text, GpuMode& out) {
+    std::wstring s = ToLower(text);
+    if (s == L"hybrid" || s == L"0") {
+        out = GpuMode::Hybrid;
+        return true;
+    }
+    if (s == L"discrete" || s == L"dgpu" || s == L"1") {
+        out = GpuMode::Discrete;
+        return true;
+    }
+    if (s == L"optimus" || s == L"dds" || s == L"2") {
+        out = GpuMode::Optimus;
+        return true;
+    }
+    if (s == L"uma" || s == L"igpu" || s == L"eco" || s == L"3") {
+        out = GpuMode::Uma;
+        return true;
+    }
+    return false;
+}
+
+bool IsGpuModeSupported(uint8_t support_mask, GpuMode mode) {
+    switch (mode) {
+        case GpuMode::Uma:      return (support_mask & kGpuSupportUma) != 0;
+        case GpuMode::Hybrid:   return (support_mask & kGpuSupportHybrid) != 0;
+        case GpuMode::Discrete: return (support_mask & kGpuSupportDiscrete) != 0;
+        case GpuMode::Optimus:  return (support_mask & kGpuSupportDds) != 0;
+        default:                return false;
+    }
+}
+
+std::wstring FormatGpuSupportMask(uint8_t mask) {
+    if (mask == 0) return L"None";
+    std::vector<const wchar_t*> names;
+    if (mask & kGpuSupportUma)      names.push_back(L"UMA");
+    if (mask & kGpuSupportHybrid)   names.push_back(L"Hybrid");
+    if (mask & kGpuSupportDiscrete) names.push_back(L"Discrete");
+    if (mask & kGpuSupportDds)      names.push_back(L"Optimus/DDS");
+    std::wstring out;
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (i > 0) out += L", ";
+        out += names[i];
+    }
+    return out;
+}
+
+const wchar_t* ThermalPolicyVersionName(ThermalPolicyVersion ver) {
+    return (ver == ThermalPolicyVersion::V1) ? L"V1 (Modern)" : L"V0 (Legacy)";
+}
+
+const wchar_t* ThermalProfileName(ThermalProfile profile) {
+    switch (profile) {
+        case ThermalProfile::Eco:         return L"Eco";
+        case ThermalProfile::Cool:        return L"Cool";
+        case ThermalProfile::Balanced:    return L"Balanced";
+        case ThermalProfile::Performance: return L"Performance";
+        case ThermalProfile::Quiet:       return L"Quiet";
+        case ThermalProfile::Unleashed:   return L"Unleashed";
+        default:                          return L"Unknown";
+    }
+}
+
+bool ParseThermalProfile(const std::wstring& text, ThermalProfile& out) {
+    std::wstring s = ToLower(text);
+    if (s == L"eco" || s == L"battery") {
+        out = ThermalProfile::Eco;
+        return true;
+    }
+    if (s == L"cool") {
+        out = ThermalProfile::Cool;
+        return true;
+    }
+    if (s == L"quiet" || s == L"silent") {
+        out = ThermalProfile::Quiet;
+        return true;
+    }
+    if (s == L"balanced" || s == L"balance" || s == L"default" || s == L"normal") {
+        out = ThermalProfile::Balanced;
+        return true;
+    }
+    if (s == L"performance" || s == L"perf" || s == L"turbo" || s == L"gaming") {
+        out = ThermalProfile::Performance;
+        return true;
+    }
+    if (s == L"unleashed" || s == L"unleash" || s == L"extreme" || s == L"l8") {
+        out = ThermalProfile::Unleashed;
+        return true;
+    }
+    return false;
+}
+
+const wchar_t* FanRoleName(FanRole role) {
+    switch (role) {
+        case FanRole::Cpu:     return L"CPU";
+        case FanRole::Gpu:     return L"GPU";
+        case FanRole::Exhaust: return L"Exhaust";
+        case FanRole::Pump:    return L"Pump";
+        case FanRole::Intake:  return L"Intake";
+        case FanRole::Vrm:     return L"VRM";
+        default:               return L"Fan";
+    }
+}
+
+const wchar_t* KeyboardLightingTypeName(KeyboardLightingType type) {
+    switch (type) {
+        case KeyboardLightingType::Normal:                  return L"None / Standard";
+        case KeyboardLightingType::FourZoneWithNumpad:      return L"4-Zone RGB (Numpad)";
+        case KeyboardLightingType::FourZoneWithoutNumpad:   return L"4-Zone RGB (TKL)";
+        case KeyboardLightingType::RgbPerKey:               return L"Per-Key RGB (HID/MCU)";
+        case KeyboardLightingType::OneZoneWithNumpad:       return L"1-Zone RGB (Numpad)";
+        case KeyboardLightingType::OneZoneWithoutNumpad:    return L"1-Zone RGB (TKL)";
+        case KeyboardLightingType::FourZoneMcuWithNumpad:   return L"4-Zone MCU RGB (Numpad)";
+        case KeyboardLightingType::FourZoneMcuWithoutNumpad:return L"4-Zone MCU RGB (TKL)";
+        case KeyboardLightingType::LegacyFourZone:          return L"4-Zone RGB (Legacy WMI)";
+        default:                                            return L"Unknown";
+    }
+}
+
+uint8_t ZoneCountForLightingType(KeyboardLightingType type) {
+    switch (type) {
+        case KeyboardLightingType::FourZoneWithNumpad:
+        case KeyboardLightingType::FourZoneWithoutNumpad:
+        case KeyboardLightingType::LegacyFourZone:
+            return 4;
+        case KeyboardLightingType::OneZoneWithNumpad:
+        case KeyboardLightingType::OneZoneWithoutNumpad:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+const wchar_t* ZoneDisplayName(size_t index) {
+    switch (index) {
+        case 0: return L"Right / Numpad";
+        case 1: return L"Center";
+        case 2: return L"Left";
+        case 3: return L"WASD";
+        default: return L"Unknown";
+    }
+}
+
+const wchar_t* UsbTypeCScenarioName(uint8_t code) {
+    switch (code) {
+        case 0:  return L"OK / Normal";
+        case 1:  return L"USB-C Adapter OK (Charges in Sleep/Off)";
+        case 7:  return L"Adapter Rejected (Power Mismatch)";
+        case 9:  return L"Incompatible USB-C Cable";
+        case 10: return L"Non-HP USB-C Adapter";
+        case 13: return L"Port Over-Voltage";
+        default: return L"Other";
+    }
+}
+
+bool ParseHexColor(const std::wstring& text, RgbColor& out) {
+    std::wstring s = text;
+    if (!s.empty() && s[0] == L'#') {
+        s.erase(0, 1);
+    } else if (s.size() >= 2 && s[0] == L'0' && (s[1] == L'x' || s[1] == L'X')) {
+        s.erase(0, 2);
+    }
+    if (s.size() != 6) {
+        return false;
+    }
+    int n[6];
+    for (size_t i = 0; i < 6; ++i) {
+        n[i] = HexNibble(s[i]);
+        if (n[i] < 0) return false;
+    }
+    out.r = static_cast<uint8_t>((n[0] << 4) | n[1]);
+    out.g = static_cast<uint8_t>((n[2] << 4) | n[3]);
+    out.b = static_cast<uint8_t>((n[4] << 4) | n[5]);
+    return true;
+}
+
+std::wstring FormatHexColor(const RgbColor& c) {
+    wchar_t buf[16];
+    swprintf_s(buf, L"#%02X%02X%02X", c.r, c.g, c.b);
+    return buf;
+}
+
+SystemDesignData DecodeSystemDesignData(const std::vector<uint8_t>& buf, const std::wstring& board_id) {
+    SystemDesignData out{};
+    if (buf.size() < 8) {
+        return out;
+    }
+    out.valid = true;
+    out.raw = buf;
+    out.shipping_adapter_watts = static_cast<uint16_t>(buf[0] | (static_cast<uint16_t>(buf[1]) << 8));
+    out.byte2_raw = buf[2];
+    out.thermal_policy_version = (buf[3] >= 1 && !IsForcedV0Board(board_id))
+                                     ? ThermalPolicyVersion::V1
+                                     : ThermalPolicyVersion::V0;
+    out.sw_fan_control_supported = (buf[4] & 0x01u) != 0;
+    out.extreme_mode_supported = (buf[4] & 0x02u) != 0;
+    out.extreme_mode_unlocked = (buf[4] & 0x04u) != 0;
+    out.gpu_support_mask = buf[7];
+    return out;
+}
+
+uint8_t EncodeThermalPolicyByte(ThermalProfile profile, ThermalPolicyVersion ver) {
+    if (profile == ThermalProfile::Unleashed) {
+        return 0x04u;  // L8 / Extreme / Unleashed policy (same on V0 and V1)
+    }
+    if (ver == ThermalPolicyVersion::V1) {
+        switch (profile) {
+            case ThermalProfile::Balanced:
+            case ThermalProfile::Eco:
+                return 0x30u;  // L2: Default / Balanced / Eco base policy
+            case ThermalProfile::Performance:
+                return 0x31u;  // L7: Performance policy
+            case ThermalProfile::Cool:
+            case ThermalProfile::Quiet:
+                return 0x50u;  // L4: Cool / Quiet policy
+            default:
+                return 0x30u;
+        }
+    }
+    // ThermalPolicyVersion::V0 (legacy OMEN / Victus)
+    switch (profile) {
+        case ThermalProfile::Balanced:
+        case ThermalProfile::Eco:
+            return 0x00u;
+        case ThermalProfile::Performance:
+            return 0x01u;
+        case ThermalProfile::Cool:
+            return 0x02u;
+        case ThermalProfile::Quiet:
+            return 0x03u;
+        default:
+            return 0x00u;
+    }
+}
+
+FanTable ParseFanTable(const std::vector<uint8_t>& buf) {
+    FanTable table{};
+    if (buf.size() < 4) return table;
+    uint8_t num_fans = buf[0];
+    if (num_fans == 0 || num_fans > 6) return table;
+
+    table.num_fans = num_fans;
+    size_t tuple_len = static_cast<size_t>(num_fans) + 1;
+    size_t pos = 2;
+    while (pos + tuple_len <= buf.size()) {
+        bool all_zero = true;
+        for (size_t i = 0; i < tuple_len; ++i) {
+            if (buf[pos + i] != 0) {
+                all_zero = false;
+                break;
+            }
+        }
+        if (all_zero) break;
+
+        FanTableRow row{};
+        row.fan_levels.assign(buf.begin() + pos, buf.begin() + pos + num_fans);
+        row.acoustic_db = buf[pos + num_fans];
+        table.rows.push_back(std::move(row));
+        pos += tuple_len;
+    }
+    return table;
+}
+
+std::vector<uint8_t> FanLevelsForPercent(const FanTable& table, uint8_t percent) {
+    if (!table.valid()) return {};
+    uint8_t p = std::min<uint8_t>(percent, 100);
+    size_t max_idx = table.rows.size() - 1;
+    size_t idx = static_cast<size_t>(std::lround((static_cast<double>(p) / 100.0) * static_cast<double>(max_idx)));
+    idx = std::min(idx, max_idx);
+    return table.rows[idx].fan_levels;
+}
+
+std::vector<FanRole> DecodeFanRoles(const std::vector<uint8_t>& buf, bool* out_clean_creek) {
+    std::vector<FanRole> roles;
+    if (buf.size() < 4) return roles;
+
+    // Bytes 0..3 hold 4-bit nibbles for fan types (up to 7 fans, matching PerformanceControlHelper::GetFanType).
+    for (size_t i = 0; i < 4; ++i) {
+        uint8_t lo = buf[i] & 0x0Fu;
+        uint8_t hi = (buf[i] >> 4) & 0x0Fu;
+        if (lo != 0) roles.push_back(static_cast<FanRole>(lo));
+        if (i < 3 && hi != 0) roles.push_back(static_cast<FanRole>(hi));
+    }
+    if (out_clean_creek) {
+        bool cc = false;
+        if (buf.size() >= 10) {
+            cc = (buf[8] != 0 || buf[9] != 0);
+        }
+        *out_clean_creek = cc;
+    }
+    return roles;
+}
+
+bool DecodeFourZoneBuffer(const std::vector<uint8_t>& buf, FourZoneColors& out) {
+    constexpr size_t kRequired = wmi_cmd::kFourZoneColorOffset + wmi_cmd::kFourZoneCount * 3;
+    if (buf.size() < kRequired) {
+        return false;
+    }
+    for (size_t i = 0; i < wmi_cmd::kFourZoneCount; ++i) {
+        size_t off = wmi_cmd::kFourZoneColorOffset + i * 3;
+        out.zones[i].r = buf[off + 0];
+        out.zones[i].g = buf[off + 1];
+        out.zones[i].b = buf[off + 2];
+    }
+    return true;
+}
+
+bool EncodeFourZoneBuffer(std::vector<uint8_t>& in_out_buf, const FourZoneColors& colors) {
+    if (in_out_buf.size() < wmi_cmd::kFourZoneBufferSize) {
+        in_out_buf.resize(wmi_cmd::kFourZoneBufferSize, 0);
+    }
+    for (size_t i = 0; i < wmi_cmd::kFourZoneCount; ++i) {
+        size_t off = wmi_cmd::kFourZoneColorOffset + i * 3;
+        in_out_buf[off + 0] = colors.zones[i].r;
+        in_out_buf[off + 1] = colors.zones[i].g;
+        in_out_buf[off + 2] = colors.zones[i].b;
+    }
+    return true;
+}
+
+uint8_t EncodeGpuModeByte(GpuMode mode, bool no_reboot_flag) {
+    uint8_t raw = static_cast<uint8_t>(mode) & 0x7Fu;
+    return no_reboot_flag ? static_cast<uint8_t>(raw | 0x80u) : raw;
+}
+
+GpuMode DecodeGpuModeByte(uint8_t raw_byte, bool* out_no_reboot_flag) {
+    if (out_no_reboot_flag) {
+        *out_no_reboot_flag = (raw_byte & 0x80u) != 0;
+    }
+    uint8_t mode_val = raw_byte & 0x7Fu;
+    switch (mode_val) {
+        case 0: return GpuMode::Hybrid;
+        case 1: return GpuMode::Discrete;
+        case 2: return GpuMode::Optimus;
+        case 3: return GpuMode::Uma;
+        default: return GpuMode::Unknown;
+    }
+}
+
+uint8_t EncodeBrightnessByte(bool enabled, uint8_t brightness) {
+    uint8_t clamped = std::min<uint8_t>(brightness, 100);
+    if (enabled) {
+        if (clamped == 0) clamped = 100;
+        return static_cast<uint8_t>(0x80u | clamped);
+    }
+    return clamped;
+}
+
+BacklightState DecodeBrightnessByte(uint8_t raw_byte) {
+    BacklightState st{};
+    st.raw_byte = raw_byte;
+    st.enabled = (raw_byte & 0x80u) != 0;
+    st.brightness = std::min<uint8_t>(static_cast<uint8_t>(raw_byte & 0x7Fu), 100);
+    return st;
+}
+
+void OmenHardware::ProbeCapabilities(OmenCapabilities& out, const std::wstring& board_id) {
+    out = OmenCapabilities{};
+    std::wstring err;
+
+    // 1. SystemDesignData (0x20008 / 0x28)
+    GetSystemDesignData(out.design, board_id, err);
+    out.sw_fan_control_supported = out.design.sw_fan_control_supported;
+
+    // 2. GPU Switcher (modern via SystemDesignData[7], or legacy via 0x01/0x52)
+    if (GetSupportedGpuModes(out.gpu_support_mask, out.gpu_switcher_legacy, err)) {
+        out.gpu_switcher_supported = (out.gpu_support_mask != 0);
+    }
+
+    // 3. Fans (count, roles, table, max fan)
+    bool ocp = false, otp = false;
+    if (GetFanCountAndProtection(out.fan_count, ocp, otp, err) && out.fan_count == 0) {
+        out.fan_count = 0;
+    }
+    GetFanRoles(out.fan_roles, out.clean_creek_supported, err);
+    if (GetFanTable(out.fan_table, err) && out.fan_table.valid()) {
+        if (out.fan_count == 0) out.fan_count = out.fan_table.num_fans;
+        out.sw_fan_control_supported = true;
+    }
+    bool max_fan_val = false;
+    out.max_fan_supported = GetMaxFan(max_fan_val, err);
+
+    // 4. GPU Power Control (cTGP / PPAB)
+    GpuPowerState gp{};
+    out.gpu_power_supported = GetGpuPower(gp, err);
+
+    // 5. Keyboard Lighting (0x20008/0x2B + legacy 0x20009/0x01 fallback)
+    if (GetKeyboardLightingType(out.kb_type, err)) {
+        out.wmi_rgb_zone_count = ZoneCountForLightingType(out.kb_type);
+    }
+    BacklightState bl{};
+    out.wmi_backlight_supported = GetBacklight(bl, err);
+    if (out.wmi_rgb_zone_count == 0 && out.wmi_backlight_supported) {
+        // Fallback probe: if GetFourZoneColors succeeds on an older OMEN/Victus, expose 4-zone WMI.
+        FourZoneColors test_colors{};
+        if (GetFourZoneColors(test_colors, err)) {
+            out.wmi_rgb_zone_count = 4;
+            if (out.kb_type == KeyboardLightingType::Unknown) {
+                out.kb_type = KeyboardLightingType::LegacyFourZone;
+            }
+        }
+    }
+}
+
+bool OmenHardware::GetSystemDesignData(
+    SystemDesignData& out,
+    const std::wstring& board_id,
+    std::wstring& err) {
+    out = SystemDesignData{};
+    std::vector<uint8_t> zeros(4, 0);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeSystemDesignData, zeros, 128);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    out = DecodeSystemDesignData(res.data, board_id);
+    if (!out.valid) {
+        err = L"SystemDesignData payload too short.";
+        return false;
+    }
+    return true;
+}
+
+bool OmenHardware::GetSupportedGpuModes(uint8_t& out_mask, bool& out_legacy, std::wstring& err) {
+    out_mask = kGpuSupportNone;
+    out_legacy = false;
+
+    std::vector<uint8_t> zeros(4, 0);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeSystemDesignData, zeros, 128);
+    if (res.ok() && res.data.size() > 7 && res.data[7] != 0) {
+        out_mask = res.data[7];
+        return true;
+    }
+
+    if (SUCCEEDED(res.hresult)) {
+        WmiBiosResult legacy = bios_.Execute(
+            wmi_cmd::kBiosConfigRead, wmi_cmd::kTypeGpuMode, {}, 4);
+        if (legacy.ok()) {
+            out_legacy = true;
+            out_mask = static_cast<uint8_t>(kGpuSupportHybrid | kGpuSupportDiscrete);
+            return true;
+        }
+        err = legacy.error_message;
+        return false;
+    }
+
+    err = res.error_message;
+    return false;
+}
+
+bool OmenHardware::GetGpuMode(GpuMode& out_mode, bool& out_no_reboot_flag, std::wstring& err) {
+    out_mode = GpuMode::Unknown;
+    out_no_reboot_flag = false;
+
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kBiosConfigRead, wmi_cmd::kTypeGpuMode, {}, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    if (res.data.empty()) {
+        err = L"BIOS returned empty GPU mode payload.";
+        return false;
+    }
+    out_mode = DecodeGpuModeByte(res.data[0], &out_no_reboot_flag);
+    return true;
+}
+
+bool OmenHardware::SetGpuMode(GpuMode mode, bool force, bool no_reboot_flag, std::wstring& err) {
+    if (mode == GpuMode::Unknown) {
+        err = L"Invalid GPU mode.";
+        return false;
+    }
+
+    if (!force) {
+        uint8_t mask = 0;
+        bool legacy = false;
+        std::wstring cap_err;
+        if (GetSupportedGpuModes(mask, legacy, cap_err) && mask != 0) {
+            if (!IsGpuModeSupported(mask, mode)) {
+                err = L"Mode '" + std::wstring(GpuModeName(mode)) +
+                      L"' is not reported as supported by BIOS (supported: " +
+                      FormatGpuSupportMask(mask) + L"). Use --force to override.";
+                return false;
+            }
+        }
+    }
+
+    std::vector<uint8_t> payload(4, 0);
+    payload[0] = EncodeGpuModeByte(mode, no_reboot_flag);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kBiosConfigWrite, wmi_cmd::kTypeGpuMode, payload, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    return true;
+}
+
+bool OmenHardware::SetThermalProfile(
+    ThermalProfile profile,
+    ThermalPolicyVersion ver,
+    bool fan_control_by_bios,
+    std::wstring& err) {
+    uint8_t policy_byte = EncodeThermalPolicyByte(profile, ver);
+    return SetThermalPolicyRaw(policy_byte, fan_control_by_bios, err);
+}
+
+bool OmenHardware::SetThermalPolicyRaw(
+    uint8_t policy_byte,
+    bool fan_control_by_bios,
+    std::wstring& err) {
+    std::vector<uint8_t> payload = {
+        0xFFu,
+        policy_byte,
+        static_cast<uint8_t>(fan_control_by_bios ? 1u : 0u),
+        0x00u,
+    };
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeSetThermalPolicy, payload, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    return true;
+}
+
+bool OmenHardware::GetFanCountAndProtection(
+    uint8_t& out_fans,
+    bool& out_ocp,
+    bool& out_otp,
+    std::wstring& err) {
+    out_fans = 0;
+    out_ocp = false;
+    out_otp = false;
+    std::vector<uint8_t> zeros(4, 0);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeNumOfFans, zeros, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    if (!res.data.empty()) {
+        out_fans = res.data[0];
+    }
+    if (res.data.size() >= 2) {
+        out_ocp = (res.data[1] & 0x01u) != 0;
+        out_otp = (res.data[1] & 0x02u) != 0;
+    }
+    return true;
+}
+
+bool OmenHardware::GetFanRoles(std::vector<FanRole>& out_roles, bool& out_clean_creek, std::wstring& err) {
+    out_roles.clear();
+    out_clean_creek = false;
+    std::vector<uint8_t> zeros(4, 0);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeGetFanType, zeros, 128);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    out_roles = DecodeFanRoles(res.data, &out_clean_creek);
+    return !out_roles.empty();
+}
+
+bool OmenHardware::GetFanTable(FanTable& out_table, std::wstring& err) {
+    out_table = FanTable{};
+    std::vector<uint8_t> zeros(4, 0);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeGetFanTable, zeros, 128);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    out_table = ParseFanTable(res.data);
+    if (!out_table.valid()) {
+        err = L"BIOS returned empty or invalid fan table.";
+        return false;
+    }
+    return true;
+}
+
+bool OmenHardware::GetFanSpeeds(std::vector<uint32_t>& out_rpms, std::wstring& err) {
+    out_rpms.clear();
+    std::vector<uint8_t> zeros(4, 0);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeGetFanLevel, zeros, 128);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    // HP returns fan speeds in units of 100 RPM terminated by 0 (or fan count).
+    for (uint8_t b : res.data) {
+        if (b == 0) break;
+        out_rpms.push_back(static_cast<uint32_t>(b) * 100u);
+    }
+    return true;
+}
+
+bool OmenHardware::GetMaxFan(bool& out_on, std::wstring& err) {
+    out_on = false;
+    std::vector<uint8_t> zeros(4, 0);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeGetMaxFan, zeros, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    if (!res.data.empty()) {
+        out_on = (res.data[0] != 0);
+    }
+    return true;
+}
+
+bool OmenHardware::SetMaxFan(bool on, std::wstring& err) {
+    std::vector<uint8_t> payload(4, 0);
+    payload[0] = on ? 1u : 0u;
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeSetMaxFan, payload, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    return true;
+}
+
+bool OmenHardware::SetFanLevels(const std::vector<uint8_t>& levels_100rpm, std::wstring& err) {
+    if (levels_100rpm.empty()) {
+        err = L"No fan speed levels specified.";
+        return false;
+    }
+    std::vector<uint8_t> payload(128, 0);
+    size_t count = std::min<size_t>(levels_100rpm.size(), 4);
+    for (size_t i = 0; i < count; ++i) {
+        payload[i] = levels_100rpm[i];
+    }
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeSetFanLevel, payload, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    return true;
+}
+
+bool OmenHardware::SetFanPercent(uint8_t percent, const FanTable& table, std::wstring& err) {
+    if (!table.valid()) {
+        err = L"BIOS fan table unavailable on this device.";
+        return false;
+    }
+    // Disable Max Fan first so BIOS accepts manual speed levels cleanly.
+    std::wstring max_err;
+    SetMaxFan(false, max_err);
+
+    std::vector<uint8_t> levels = FanLevelsForPercent(table, percent);
+    return SetFanLevels(levels, err);
+}
+
+bool OmenHardware::SetFanAuto(ThermalProfile profile, ThermalPolicyVersion ver, std::wstring& err) {
+    std::wstring max_err;
+    SetMaxFan(false, max_err);
+    // Reset manual fan speed to 0 and hand control back to BIOS thermal policy.
+    std::wstring rst_err;
+    SetFanLevels({0, 0}, rst_err);
+    return SetThermalProfile(profile, ver, true, err);
+}
+
+bool OmenHardware::GetGpuPower(GpuPowerState& out_state, std::wstring& err) {
+    out_state = GpuPowerState{};
+    std::vector<uint8_t> zeros(4, 0);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeGetGpuPower, zeros, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    if (res.data.size() < 4) {
+        err = L"BIOS returned truncated GPU power payload.";
+        return false;
+    }
+    out_state.ctgp = (res.data[0] != 0);
+    out_state.ppab = (res.data[1] != 0);
+    out_state.dstate = res.data[2];
+    out_state.gps = res.data[3];
+    return true;
+}
+
+bool OmenHardware::SetGpuPower(const GpuPowerState& state, std::wstring& err) {
+    std::vector<uint8_t> payload = {
+        static_cast<uint8_t>(state.ctgp ? 1u : 0u),
+        static_cast<uint8_t>(state.ppab ? 1u : 0u),
+        state.dstate,
+        state.gps,
+    };
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeSetGpuPower, payload, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    return true;
+}
+
+BiosSensors OmenHardware::GetBiosSensors() {
+    BiosSensors s{};
+    auto read_sensor = [&](uint8_t id) -> int {
+        std::vector<uint8_t> in = {id, 0, 0, 0};
+        WmiBiosResult res = bios_.Execute(
+            wmi_cmd::kGamingControl, wmi_cmd::kTypeGetBiosSensor, in, 4);
+        if (res.ok() && !res.data.empty()) {
+            int val = static_cast<int>(res.data[0]);
+            if (val > 0 && val < 130) {
+                return val;
+            }
+        }
+        return -1;
+    };
+    s.ir_temp_c = read_sensor(0);
+    s.ambient_temp_c = read_sensor(1);
+    s.pch_temp_c = read_sensor(2);
+    s.vrm_temp_c = read_sensor(3);
+    s.nb_ambient_temp_c = read_sensor(4);
+    return s;
+}
+
+PowerDiagnostics OmenHardware::GetPowerDiagnostics() {
+    PowerDiagnostics p{};
+
+    // AC Adapter power rating (0x01 / 0x0F -> byte[3] * 5 W)
+    WmiBiosResult adp = bios_.Execute(
+        wmi_cmd::kBiosConfigRead, wmi_cmd::kTypeAdapterStatus, {}, 4);
+    if (adp.ok() && adp.data.size() >= 4 && adp.data[3] != 0xFFu) {
+        p.has_adapter = true;
+        p.adapter_watts = static_cast<int>(adp.data[3]) * 5;
+    }
+
+    // USB Type-C scenario (0x2000B / 0x01)
+    std::vector<uint8_t> z4(4, 0);
+    WmiBiosResult usbc = bios_.Execute(
+        wmi_cmd::kUsbTypeCControl, wmi_cmd::kTypeUsbTypeCStatus, z4, 128);
+    if (usbc.ok() && !usbc.data.empty()) {
+        p.has_usbc = true;
+        p.usbc_scenario = usbc.data[0];
+    }
+
+    // PL4 & Concurrent TDP (0x20008 / 0x2A)
+    WmiBiosResult pd = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeGetPowerData, {}, 128);
+    if (pd.ok() && pd.data.size() >= 8) {
+        p.has_power_data = true;
+        p.pl4_watts = pd.data[6];
+        p.concurrent_tdp = pd.data[7];
+    }
+
+    // OCP/OTP protection flags (0x20008 / 0x10)
+    uint8_t fans = 0;
+    std::wstring err;
+    if (GetFanCountAndProtection(fans, p.ocp_active, p.otp_active, err)) {
+        p.has_protection = true;
+    }
+
+    // Thermal throttling flag (0x20008 / 0x35, in={0, 4, 0, 0})
+    std::vector<uint8_t> thr_in = {0, 4, 0, 0};
+    WmiBiosResult thr = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeGetThrottling, thr_in, 128);
+    if (thr.ok() && !thr.data.empty()) {
+        p.has_throttling = true;
+        p.thermal_throttling = (thr.data[0] != 0);
+    }
+
+    return p;
+}
+
+bool OmenHardware::GetKeyboardLightingType(KeyboardLightingType& out, std::wstring& err) {
+    out = KeyboardLightingType::Unknown;
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeKeyboardType, {}, 4);
+    if (res.ok() && !res.data.empty()) {
+        uint8_t v = res.data[0];
+        if (v <= 7) {
+            out = static_cast<KeyboardLightingType>(v);
+            return true;
+        }
+    }
+
+    // Legacy fallback (2018-2020 OMEN/Victus): 0x20009 / Type 1 -> data[0] & 1
+    WmiBiosResult legacy = bios_.Execute(
+        wmi_cmd::kLedControl, wmi_cmd::kTypeLedIsSupported, {}, 128);
+    if (legacy.ok() && !legacy.data.empty() && (legacy.data[0] & 0x01u) != 0) {
+        out = KeyboardLightingType::LegacyFourZone;
+        return true;
+    }
+
+    err = res.error_message.empty() ? legacy.error_message : res.error_message;
+    return false;
+}
+
+bool OmenHardware::GetFourZoneColors(FourZoneColors& out_colors, std::wstring& err) {
+    std::vector<uint8_t> in_buf(4, 0);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kLedControl, wmi_cmd::kTypeLedGetColor, in_buf, 128);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    if (!DecodeFourZoneBuffer(res.data, out_colors)) {
+        err = L"BIOS returned truncated keyboard RGB buffer.";
+        return false;
+    }
+    return true;
+}
+
+bool OmenHardware::ReadRawFourZoneBuffer(std::vector<uint8_t>& out_buf, std::wstring& err) {
+    std::vector<uint8_t> in_buf(4, 0);
+    WmiBiosResult cur = bios_.Execute(
+        wmi_cmd::kLedControl, wmi_cmd::kTypeLedGetColor, in_buf, 128);
+    if (!cur.ok()) {
+        err = L"Failed to read 4-zone buffer: " + cur.error_message;
+        return false;
+    }
+    out_buf = std::move(cur.data);
+    if (out_buf.size() < wmi_cmd::kFourZoneBufferSize) {
+        out_buf.resize(wmi_cmd::kFourZoneBufferSize, 0);
+    }
+    return true;
+}
+
+bool OmenHardware::WriteFourZoneColorsCached(
+    std::vector<uint8_t>& cached_buf,
+    const FourZoneColors& colors,
+    std::wstring& err) {
+    if (cached_buf.size() < wmi_cmd::kFourZoneBufferSize) {
+        if (!ReadRawFourZoneBuffer(cached_buf, err)) return false;
+    }
+    EncodeFourZoneBuffer(cached_buf, colors);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kLedControl, wmi_cmd::kTypeLedSetColor, cached_buf, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    return true;
+}
+
+bool OmenHardware::SetFourZoneColors(const FourZoneColors& colors, std::wstring& err) {
+    std::vector<uint8_t> write_buf;
+    if (!ReadRawFourZoneBuffer(write_buf, err)) {
+        return false;
+    }
+    return WriteFourZoneColorsCached(write_buf, colors, err);
+}
+
+bool OmenHardware::GetBacklight(BacklightState& out_state, std::wstring& err) {
+    std::vector<uint8_t> in_buf(4, 0);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kLedControl, wmi_cmd::kTypeLedGetBrightness, in_buf, 128);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    if (res.data.empty()) {
+        err = L"BIOS returned empty brightness payload.";
+        return false;
+    }
+    out_state = DecodeBrightnessByte(res.data[0]);
+    return true;
+}
+
+bool OmenHardware::SetBacklight(bool enabled, uint8_t brightness, std::wstring& err) {
+    std::vector<uint8_t> payload(4, 0);
+    payload[0] = EncodeBrightnessByte(enabled, brightness);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kLedControl, wmi_cmd::kTypeLedSetBrightness, payload, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    return true;
+}
+
+bool OmenHardware::SetIdleBacklight(bool enabled, std::wstring& err) {
+    std::vector<uint8_t> payload(4, 0);
+    payload[0] = enabled ? 1u : 0u;
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeSetIdleBacklight, payload, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    return true;
+}
+
+}  // namespace badomen

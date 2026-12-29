@@ -1,0 +1,398 @@
+#include "telemetry.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <algorithm>
+#include <cwctype>
+#include <set>
+
+namespace badomen {
+
+namespace {
+
+// Minimal NVML C ABI definitions for dynamic loading (no CUDA SDK needed).
+using nvmlReturn_t = int;
+using nvmlDevice_t = void*;
+constexpr nvmlReturn_t kNvmlSuccess = 0;
+constexpr unsigned int kNvmlTemperatureGpu = 0;
+
+struct nvmlUtilization_t {
+    unsigned int gpu;
+    unsigned int memory;
+};
+
+struct nvmlMemory_t {
+    unsigned long long total;
+    unsigned long long free;
+    unsigned long long used;
+};
+
+using FnNvmlInit = nvmlReturn_t (*)();
+using FnNvmlShutdown = nvmlReturn_t (*)();
+using FnNvmlGetCount = nvmlReturn_t (*)(unsigned int*);
+using FnNvmlGetHandle = nvmlReturn_t (*)(unsigned int, nvmlDevice_t*);
+using FnNvmlGetName = nvmlReturn_t (*)(nvmlDevice_t, char*, unsigned int);
+using FnNvmlGetDriver = nvmlReturn_t (*)(char*, unsigned int);
+using FnNvmlGetTemp = nvmlReturn_t (*)(nvmlDevice_t, unsigned int, unsigned int*);
+using FnNvmlGetUtil = nvmlReturn_t (*)(nvmlDevice_t, nvmlUtilization_t*);
+using FnNvmlGetPower = nvmlReturn_t (*)(nvmlDevice_t, unsigned int*);
+using FnNvmlGetPowerLimit = nvmlReturn_t (*)(nvmlDevice_t, unsigned int*);
+using FnNvmlGetClock = nvmlReturn_t (*)(nvmlDevice_t, unsigned int, unsigned int*);
+using FnNvmlGetMem = nvmlReturn_t (*)(nvmlDevice_t, nvmlMemory_t*);
+constexpr unsigned int kNvmlClockGraphics = 0;
+constexpr unsigned int kNvmlClockMem = 2;
+
+// Windows Power Mode Overlay GUIDs (same ones used by Windows Settings & HP OMEN Hub).
+// Best Power Efficiency: {961cc777-2547-4f9d-8174-7d86181b8a7a}
+constexpr GUID kGuidBestEfficiency = {
+    0x961cc777, 0x2547, 0x4f9d, {0x81, 0x74, 0x7d, 0x86, 0x18, 0x1b, 0x8a, 0x7a}};
+// Balanced / Better Performance default: {00000000-0000-0000-0000-000000000000}
+constexpr GUID kGuidBalanced = {
+    0x00000000, 0x0000, 0x0000, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
+// Best Performance: {ded574b5-45a0-4f42-8737-46345c09c238}
+constexpr GUID kGuidBestPerformance = {
+    0xded574b5, 0x45a0, 0x4f42, {0x87, 0x37, 0x46, 0x34, 0x5c, 0x09, 0xc2, 0x38}};
+
+using FnPowerGetActualOverlay = DWORD(WINAPI*)(GUID*);
+using FnPowerSetActiveOverlay = DWORD(WINAPI*)(const GUID*);
+
+uint64_t FileTimeToU64(const FILETIME& ft) {
+    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+}
+
+std::wstring AnsiToWide(const char* s) {
+    if (!s || !*s) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (n <= 1) return L"";
+    std::wstring out(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), n);
+    return out;
+}
+
+std::wstring ToLower(std::wstring s) {
+    for (wchar_t& c : s) c = static_cast<wchar_t>(towlower(c));
+    return s;
+}
+
+}  // namespace
+
+NvmlMonitor::NvmlMonitor() {
+    HMODULE mod = LoadLibraryW(L"nvml.dll");
+    if (!mod) {
+        // Fallback standard NVIDIA driver store location.
+        mod = LoadLibraryW(L"C:\\Windows\\System32\\nvml.dll");
+    }
+    if (!mod) return;
+
+    auto init = reinterpret_cast<FnNvmlInit>(GetProcAddress(mod, "nvmlInit_v2"));
+    if (!init) init = reinterpret_cast<FnNvmlInit>(GetProcAddress(mod, "nvmlInit"));
+    auto get_count = reinterpret_cast<FnNvmlGetCount>(GetProcAddress(mod, "nvmlDeviceGetCount_v2"));
+    if (!get_count) get_count = reinterpret_cast<FnNvmlGetCount>(GetProcAddress(mod, "nvmlDeviceGetCount"));
+    auto get_handle = reinterpret_cast<FnNvmlGetHandle>(GetProcAddress(mod, "nvmlDeviceGetHandleByIndex_v2"));
+    if (!get_handle) get_handle = reinterpret_cast<FnNvmlGetHandle>(GetProcAddress(mod, "nvmlDeviceGetHandleByIndex"));
+
+    if (!init || !get_count || !get_handle || init() != kNvmlSuccess) {
+        FreeLibrary(mod);
+        return;
+    }
+
+    unsigned int count = 0;
+    nvmlDevice_t dev = nullptr;
+    if (get_count(&count) != kNvmlSuccess || count == 0 || get_handle(0, &dev) != kNvmlSuccess || !dev) {
+        auto shutdown = reinterpret_cast<FnNvmlShutdown>(GetProcAddress(mod, "nvmlShutdown"));
+        if (shutdown) shutdown();
+        FreeLibrary(mod);
+        return;
+    }
+
+    dll_ = mod;
+    device_ = dev;
+    ready_ = true;
+}
+
+NvmlMonitor::~NvmlMonitor() {
+    if (dll_) {
+        HMODULE mod = static_cast<HMODULE>(dll_);
+        if (ready_) {
+            auto shutdown = reinterpret_cast<FnNvmlShutdown>(GetProcAddress(mod, "nvmlShutdown"));
+            if (shutdown) shutdown();
+        }
+        FreeLibrary(mod);
+        dll_ = nullptr;
+        device_ = nullptr;
+        ready_ = false;
+    }
+}
+
+bool NvmlMonitor::Poll(NvidiaTelemetry& out) {
+    out = NvidiaTelemetry{};
+    if (!ready_ || !dll_ || !device_) return false;
+
+    HMODULE mod = static_cast<HMODULE>(dll_);
+    auto get_name = reinterpret_cast<FnNvmlGetName>(GetProcAddress(mod, "nvmlDeviceGetName"));
+    auto get_driver = reinterpret_cast<FnNvmlGetDriver>(GetProcAddress(mod, "nvmlSystemGetDriverVersion"));
+    auto get_temp = reinterpret_cast<FnNvmlGetTemp>(GetProcAddress(mod, "nvmlDeviceGetTemperature"));
+    auto get_util = reinterpret_cast<FnNvmlGetUtil>(GetProcAddress(mod, "nvmlDeviceGetUtilizationRates"));
+    auto get_power = reinterpret_cast<FnNvmlGetPower>(GetProcAddress(mod, "nvmlDeviceGetPowerUsage"));
+    auto get_plim = reinterpret_cast<FnNvmlGetPowerLimit>(GetProcAddress(mod, "nvmlDeviceGetEnforcedPowerLimit"));
+    auto get_clock = reinterpret_cast<FnNvmlGetClock>(GetProcAddress(mod, "nvmlDeviceGetClockInfo"));
+    auto get_mem = reinterpret_cast<FnNvmlGetMem>(GetProcAddress(mod, "nvmlDeviceGetMemoryInfo"));
+
+    out.available = true;
+    if (get_name) {
+        char name_buf[96]{};
+        if (get_name(device_, name_buf, sizeof(name_buf)) == kNvmlSuccess) {
+            out.name = AnsiToWide(name_buf);
+        }
+    }
+    if (get_driver) {
+        char drv_buf[80]{};
+        if (get_driver(drv_buf, sizeof(drv_buf)) == kNvmlSuccess) {
+            out.driver_version = AnsiToWide(drv_buf);
+        }
+    }
+    if (get_temp) {
+        unsigned int t = 0;
+        if (get_temp(device_, kNvmlTemperatureGpu, &t) == kNvmlSuccess) {
+            out.temp_c = static_cast<int>(t);
+        }
+    }
+    if (get_util) {
+        nvmlUtilization_t u{};
+        if (get_util(device_, &u) == kNvmlSuccess) {
+            out.gpu_util_pct = static_cast<int>(u.gpu);
+            out.mem_util_pct = static_cast<int>(u.memory);
+        }
+    }
+    if (get_power) {
+        unsigned int mw = 0;
+        if (get_power(device_, &mw) == kNvmlSuccess) {
+            out.power_watts = static_cast<double>(mw) / 1000.0;
+        }
+    }
+    if (get_plim) {
+        unsigned int mw = 0;
+        if (get_plim(device_, &mw) == kNvmlSuccess && mw > 0) {
+            out.power_limit_watts = static_cast<double>(mw) / 1000.0;
+        }
+    }
+    if (get_clock) {
+        unsigned int mhz = 0;
+        if (get_clock(device_, kNvmlClockGraphics, &mhz) == kNvmlSuccess) {
+            out.core_clock_mhz = static_cast<int>(mhz);
+        }
+        if (get_clock(device_, kNvmlClockMem, &mhz) == kNvmlSuccess) {
+            out.mem_clock_mhz = static_cast<int>(mhz);
+        }
+    }
+    if (get_mem) {
+        nvmlMemory_t mem{};
+        if (get_mem(device_, &mem) == kNvmlSuccess) {
+            out.vram_used_mb = mem.used / (1024ULL * 1024ULL);
+            out.vram_total_mb = mem.total / (1024ULL * 1024ULL);
+        }
+    }
+    return true;
+}
+
+CpuUsageSampler::CpuUsageSampler() {
+    Sample();
+}
+
+double CpuUsageSampler::Sample() {
+    FILETIME idle{}, kernel{}, user{};
+    if (!GetSystemTimes(&idle, &kernel, &user)) {
+        return -1.0;
+    }
+    uint64_t i = FileTimeToU64(idle);
+    uint64_t k = FileTimeToU64(kernel);
+    uint64_t u = FileTimeToU64(user);
+
+    double pct = -1.0;
+    if (has_prev_) {
+        uint64_t di = i - prev_idle_;
+        uint64_t dk = k - prev_kernel_;
+        uint64_t du = u - prev_user_;
+        uint64_t total = dk + du;
+        if (total > 0) {
+            double busy = static_cast<double>(total - std::min(di, total));
+            pct = (busy * 100.0) / static_cast<double>(total);
+        }
+    }
+    prev_idle_ = i;
+    prev_kernel_ = k;
+    prev_user_ = u;
+    has_prev_ = true;
+    return pct;
+}
+
+SystemTelemetry PollSystemTelemetry(CpuUsageSampler& cpu, NvmlMonitor& nvml) {
+    SystemTelemetry st{};
+    st.cpu_usage_pct = cpu.Sample();
+
+    MEMORYSTATUSEX mem{};
+    mem.dwLength = sizeof(mem);
+    if (GlobalMemoryStatusEx(&mem)) {
+        st.ram_total_mb = mem.ullTotalPhys / (1024ULL * 1024ULL);
+        st.ram_used_mb = (mem.ullTotalPhys - mem.ullAvailPhys) / (1024ULL * 1024ULL);
+        st.ram_load_pct = static_cast<int>(mem.dwMemoryLoad);
+    }
+
+    SYSTEM_POWER_STATUS pwr{};
+    if (GetSystemPowerStatus(&pwr)) {
+        st.on_ac_power = (pwr.ACLineStatus != 0);
+        if (pwr.BatteryLifePercent <= 100 && (pwr.BatteryFlag & 128) == 0) {
+            st.battery_pct = static_cast<int>(pwr.BatteryLifePercent);
+            st.battery_charging = (pwr.BatteryFlag & 8) != 0;
+        }
+    }
+
+    if (nvml.Available()) {
+        nvml.Poll(st.nv);
+    }
+    return st;
+}
+
+bool QueryPrimaryDisplayMode(DisplayModeInfo& out) {
+    out = DisplayModeInfo{};
+    DEVMODEW cur{};
+    cur.dmSize = sizeof(cur);
+    if (!EnumDisplaySettingsExW(nullptr, ENUM_CURRENT_SETTINGS, &cur, 0)) {
+        return false;
+    }
+    out.width = cur.dmPelsWidth;
+    out.height = cur.dmPelsHeight;
+    out.current_hz = cur.dmDisplayFrequency;
+
+    std::set<uint32_t> rates;
+    rates.insert(cur.dmDisplayFrequency);
+
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    for (DWORD i = 0; EnumDisplaySettingsExW(nullptr, i, &dm, 0); ++i) {
+        if (dm.dmPelsWidth == cur.dmPelsWidth &&
+            dm.dmPelsHeight == cur.dmPelsHeight &&
+            dm.dmBitsPerPel == cur.dmBitsPerPel &&
+            dm.dmDisplayFrequency > 0) {
+            rates.insert(dm.dmDisplayFrequency);
+        }
+    }
+
+    out.supported_hz.assign(rates.begin(), rates.end());
+    return true;
+}
+
+bool SetPrimaryDisplayRefreshRate(uint32_t hz, std::wstring& err) {
+    DEVMODEW cur{};
+    cur.dmSize = sizeof(cur);
+    if (!EnumDisplaySettingsExW(nullptr, ENUM_CURRENT_SETTINGS, &cur, 0)) {
+        err = L"Failed to read current display mode.";
+        return false;
+    }
+    if (cur.dmDisplayFrequency == hz) {
+        return true;
+    }
+
+    DEVMODEW target = cur;
+    target.dmDisplayFrequency = hz;
+    target.dmFields = DM_DISPLAYFREQUENCY | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+
+    LONG test = ChangeDisplaySettingsExW(nullptr, &target, nullptr, CDS_TEST, nullptr);
+    if (test != DISP_CHANGE_SUCCESSFUL) {
+        err = L"Refresh rate " + std::to_wstring(hz) + L" Hz is not supported at current resolution.";
+        return false;
+    }
+
+    LONG apply = ChangeDisplaySettingsExW(nullptr, &target, nullptr, CDS_UPDATEREGISTRY, nullptr);
+    if (apply != DISP_CHANGE_SUCCESSFUL) {
+        err = L"ChangeDisplaySettingsExW failed with code " + std::to_wstring(apply);
+        return false;
+    }
+    return true;
+}
+
+const wchar_t* WinPowerOverlayName(WinPowerOverlay mode) {
+    switch (mode) {
+        case WinPowerOverlay::BestEfficiency:  return L"Best Power Efficiency";
+        case WinPowerOverlay::Balanced:        return L"Balanced";
+        case WinPowerOverlay::BestPerformance: return L"Best Performance";
+        default:                               return L"Unknown";
+    }
+}
+
+bool ParseWinPowerOverlay(const std::wstring& text, WinPowerOverlay& out) {
+    std::wstring s = ToLower(text);
+    if (s == L"efficiency" || s == L"eco" || s == L"saver" || s == L"low") {
+        out = WinPowerOverlay::BestEfficiency;
+        return true;
+    }
+    if (s == L"balanced" || s == L"balance" || s == L"default" || s == L"normal") {
+        out = WinPowerOverlay::Balanced;
+        return true;
+    }
+    if (s == L"performance" || s == L"perf" || s == L"high" || s == L"max") {
+        out = WinPowerOverlay::BestPerformance;
+        return true;
+    }
+    return false;
+}
+
+bool GetWinPowerOverlay(WinPowerOverlay& out) {
+    out = WinPowerOverlay::Unknown;
+    HMODULE mod = LoadLibraryW(L"powrprof.dll");
+    if (!mod) return false;
+
+    auto fn = reinterpret_cast<FnPowerGetActualOverlay>(
+        GetProcAddress(mod, "PowerGetActualOverlayScheme"));
+    bool ok = false;
+    if (fn) {
+        GUID g{};
+        if (fn(&g) == ERROR_SUCCESS) {
+            if (IsEqualGUID(g, kGuidBestEfficiency)) out = WinPowerOverlay::BestEfficiency;
+            else if (IsEqualGUID(g, kGuidBestPerformance)) out = WinPowerOverlay::BestPerformance;
+            else out = WinPowerOverlay::Balanced;
+            ok = true;
+        }
+    }
+    FreeLibrary(mod);
+    return ok;
+}
+
+bool SetWinPowerOverlay(WinPowerOverlay mode, std::wstring& err) {
+    const GUID* guid = nullptr;
+    switch (mode) {
+        case WinPowerOverlay::BestEfficiency:  guid = &kGuidBestEfficiency; break;
+        case WinPowerOverlay::Balanced:        guid = &kGuidBalanced; break;
+        case WinPowerOverlay::BestPerformance: guid = &kGuidBestPerformance; break;
+        default:
+            err = L"Invalid Windows power overlay.";
+            return false;
+    }
+
+    HMODULE mod = LoadLibraryW(L"powrprof.dll");
+    if (!mod) {
+        err = L"Failed to load powrprof.dll.";
+        return false;
+    }
+
+    auto fn = reinterpret_cast<FnPowerSetActiveOverlay>(
+        GetProcAddress(mod, "PowerSetActiveOverlayScheme"));
+    if (!fn) {
+        FreeLibrary(mod);
+        err = L"PowerSetActiveOverlayScheme unavailable on this Windows version.";
+        return false;
+    }
+
+    DWORD rc = fn(guid);
+    FreeLibrary(mod);
+    if (rc != ERROR_SUCCESS) {
+        err = L"PowerSetActiveOverlayScheme failed (error " + std::to_wstring(rc) + L").";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace badomen
