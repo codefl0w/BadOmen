@@ -183,6 +183,7 @@ enum HitId : int {
     ID_ABOUT_TWITTER = 503,
     ID_ABOUT_TELEGRAM = 504,
     ID_ABOUT_EMAIL = 505,
+    ID_ABOUT_DONATE = 506,
 
     // Floating Fn+P OSD tiles
     ID_OSD_SLOT_BASE = 600,  // 600..603
@@ -3371,11 +3372,15 @@ void RenderPageAbout(AppState& st, float x0, float x1) {
 
     c.DrawLine(x0 + 16.0f, c1.bottom - 52.0f, x1 - 16.0f, c1.bottom - 52.0f, palette::Hex(palette::kBorder, 0.7f), 1.0f);
     c.DrawTextStr(L"Made by " + std::wstring(kAuthorName),
-                  MakeRect(x0 + 16.0f, c1.bottom - 44.0f, x0 + 180.0f, c1.bottom - 12.0f),
+                  MakeRect(x0 + 16.0f, c1.bottom - 44.0f, x0 + 130.0f, c1.bottom - 12.0f),
                   FontRole::BodyBold, palette::Hex(palette::kTextPrimary));
     c.DrawTextStr(kAuthorWebsite,
-                  MakeRect(x0 + 130.0f, c1.bottom - 44.0f, x1 - 180.0f, c1.bottom - 12.0f),
+                  MakeRect(x0 + 126.0f, c1.bottom - 44.0f, x1 - 344.0f, c1.bottom - 12.0f),
                   FontRole::Mono, palette::Hex(palette::kCyan));
+    c.DrawButton(ID_ABOUT_DONATE,
+                 MakeRect(x1 - 332.0f, c1.bottom - 42.0f, x1 - 176.0f, c1.bottom - 12.0f),
+                 L"Buy Me a Coffee", false, st.hovered_id == ID_ABOUT_DONATE, true, false,
+                 palette::Hex(palette::kAmber));
     c.DrawButton(ID_ABOUT_WEBSITE,
                  MakeRect(x1 - 168.0f, c1.bottom - 42.0f, x1 - 16.0f, c1.bottom - 12.0f),
                  L"Visit Website", false, st.hovered_id == ID_ABOUT_WEBSITE, true, true);
@@ -3391,8 +3396,8 @@ void RenderPageAbout(AppState& st, float x0, float x1) {
         uint32_t accent;
     } links[4] = {
         {ID_ABOUT_GITHUB,   L"GitHub  (codefl0w)",    L"Repositories, code & public contributions", palette::kTextPrimary},
-        {ID_ABOUT_TWITTER,  L"X / Twitter  (@codefl0w_)", L"DMs, updates & developer thoughts",     palette::kCyan},
-        {ID_ABOUT_TELEGRAM, L"Telegram  (@codefl0w)", L"Direct messaging & quick chat",             0x38BDF8},
+        {ID_ABOUT_TWITTER,  L"X / Twitter  (@codefl0w_)", L"Random thoughts or projects",     palette::kCyan},
+        {ID_ABOUT_TELEGRAM, L"Telegram  (@codefl0w)", L"Ask me whatever you want!",             0x38BDF8},
         {ID_ABOUT_EMAIL,    L"Proton Mail",           L"fl0w_dev@protonmail.com",                   0xA855F7},
     };
     float lw = (cw - 32.0f - 12.0f) * 0.5f;
@@ -3415,7 +3420,7 @@ void RenderPageAbout(AppState& st, float x0, float x1) {
         {L"VERSION", kAppVersion},
         {L"BUILD ID", build_id},
         {L"AUTHOR", kAuthorName},
-        {L"TARGET", L"Win32 / C++20 x64"},
+        {L"WHY?", L"RAM is expensive :("},
     };
     float pw = (cw - 32.0f - 24.0f) / 4.0f;
     for (int i = 0; i < 4; ++i) {
@@ -4257,6 +4262,7 @@ void HandleClick(AppState& st, int id, float dip_x, float dip_y) {
         SetUiStatusLocal(st, std::wstring(L"Opened ") + label + L".");
     };
     if (id == ID_ABOUT_WEBSITE)  { open_url(kAuthorWebsite, L"codefl0w.xyz"); return; }
+    if (id == ID_ABOUT_DONATE)   { open_url(kDonateUrl, L"Buy Me a Coffee"); return; }
     if (id == ID_ABOUT_GITHUB)   { open_url(L"https://github.com/codefl0w", L"GitHub"); return; }
     if (id == ID_ABOUT_TWITTER)  { open_url(L"https://x.com/codefl0w_", L"X / Twitter"); return; }
     if (id == ID_ABOUT_TELEGRAM) { open_url(L"https://t.me/codefl0w", L"Telegram"); return; }

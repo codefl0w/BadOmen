@@ -11,16 +11,16 @@ inline constexpr const wchar_t* kAppVersion = L"v0.1.0";
 inline constexpr const wchar_t* kBuildIdPrefix = L"1108";
 inline constexpr const wchar_t* kAuthorName = L"fl0w";
 inline constexpr const wchar_t* kAuthorWebsite = L"https://codefl0w.xyz";
+inline constexpr const wchar_t* kDonateUrl = L"https://buymeacoffee.com/fl0w";
 
 // 5-click easter egg popup on the About tab version badge.
-// Customize title, body text, or click threshold right here.
 inline constexpr int kEasterEggClicksRequired = 5;
-inline constexpr const wchar_t* kEasterEggTitle = L"BadOmen // Secret Unlocked";
+inline constexpr const wchar_t* kEasterEggTitle = L"I miss you";
 inline constexpr const wchar_t* kEasterEggMessage =
-    L"You found the secret!\n\n"
-    L"Zero Electron. Zero ads. ~6 MB RAM.\n"
-    L"Your laptop fans can finally rest in peace.\n\n"
-    L"- fl0w (https://codefl0w.xyz)";
+    L"I must apologize for everything, even for those I cannot control\n\n"
+    L"If one day, a speck of our memories bring joy once more,\n"
+    L"You know where to find me\n\n"
+    L"For you'll be forever my honey";
 
 // Parses C++ __DATE__ ("Mmm DD YYYY", e.g. "Dec 29 2026") into "1108YYMMDD" ("1108261229").
 inline std::wstring BuildIdFromDate(const char* date_str) {

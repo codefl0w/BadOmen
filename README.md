@@ -160,3 +160,9 @@ Modern dark-mode **GDI+ 32-bit premultiplied ARGB** native UI with Windows 11 se
 .\build\badomen.exe hub enable
 .\build\badomen.exe watch --launch-gui
 ```
+
+---
+
+## Author & Support
+
+Made by [fl0w](https://codefl0w.xyz) ([GitHub](https://github.com/codefl0w) | [X / Twitter](https://x.com/codefl0w_) | [Telegram](https://t.me/codefl0w) | [Buy Me a Coffee](https://buymeacoffee.com/fl0w)).
