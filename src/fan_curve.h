@@ -54,6 +54,20 @@ uint8_t EvaluateFanCurveRaw(const FanCurvePoints& pts, int temp_c);
 std::wstring FormatFanCurve(const FanCurvePoints& pts);
 bool ParseFanCurve(const std::wstring& text, FanCurvePoints& out);
 
+struct FanCurveSensorReading {
+    int temp_c = -1;
+    bool has_cpu_temp = false;
+    std::wstring source_label;
+};
+
+// Picks the hottest valid thermal sensor across CPU (ACPI thermal zone), GPU (NVML), and BIOS sensors.
+FanCurveSensorReading ResolveFanCurveSensor(
+    int cpu_temp_c,
+    int gpu_temp_c,
+    int bios_ir_temp_c,
+    int bios_pch_temp_c = -1,
+    int bios_vrm_temp_c = -1);
+
 // Stateful hysteresis & ramp-down damper so fans respond fast to heat spikes
 // without oscillating on 1-2 C sensor jitter.
 class FanCurveController {

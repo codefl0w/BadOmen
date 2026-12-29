@@ -4,8 +4,11 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cwctype>
 #include <set>
 
@@ -229,9 +232,111 @@ double CpuUsageSampler::Sample() {
     return pct;
 }
 
-SystemTelemetry PollSystemTelemetry(CpuUsageSampler& cpu, NvmlMonitor& nvml) {
+int ConvertAcpiKelvinToCelsius(double raw_kelvin) {
+    if (raw_kelvin <= 0.0) return -1;
+    double c = (raw_kelvin > 1000.0) ? (raw_kelvin / 10.0 - 273.15) : (raw_kelvin - 273.15);
+    int ci = static_cast<int>(std::lround(c));
+    if (ci < 15 || ci > 115) return -1;
+    return ci;
+}
+
+AcpiThermalMonitor::AcpiThermalMonitor() {
+    using FnOpen = PDH_STATUS(WINAPI*)(LPCWSTR, DWORD_PTR, PDH_HQUERY*);
+    using FnAddEn = PDH_STATUS(WINAPI*)(PDH_HQUERY, LPCWSTR, DWORD_PTR, PDH_HCOUNTER*);
+    using FnCollect = PDH_STATUS(WINAPI*)(PDH_HQUERY);
+    using FnClose = PDH_STATUS(WINAPI*)(PDH_HQUERY);
+
+    HMODULE mod = LoadLibraryW(L"pdh.dll");
+    if (!mod) return;
+
+    auto pOpen = reinterpret_cast<FnOpen>(GetProcAddress(mod, "PdhOpenQueryW"));
+    auto pAddEn = reinterpret_cast<FnAddEn>(GetProcAddress(mod, "PdhAddEnglishCounterW"));
+    auto pCollect = reinterpret_cast<FnCollect>(GetProcAddress(mod, "PdhCollectQueryData"));
+    auto pClose = reinterpret_cast<FnClose>(GetProcAddress(mod, "PdhCloseQuery"));
+    if (!pOpen || !pAddEn || !pCollect || !pClose) {
+        FreeLibrary(mod);
+        return;
+    }
+
+    PDH_HQUERY q = nullptr;
+    PDH_HCOUNTER c = nullptr;
+    if (pOpen(nullptr, 0, &q) != ERROR_SUCCESS) {
+        FreeLibrary(mod);
+        return;
+    }
+
+    PDH_STATUS st = pAddEn(q, L"\\Thermal Zone Information(*)\\High Precision Temperature", 0, &c);
+    if (st != ERROR_SUCCESS) {
+        st = pAddEn(q, L"\\Thermal Zone Information(*)\\Temperature", 0, &c);
+    }
+    if (st != ERROR_SUCCESS || pCollect(q) != ERROR_SUCCESS) {
+        pClose(q);
+        FreeLibrary(mod);
+        return;
+    }
+
+    dll_ = mod;
+    query_ = q;
+    counter_ = c;
+    ready_ = true;
+}
+
+AcpiThermalMonitor::~AcpiThermalMonitor() {
+    if (dll_) {
+        using FnClose = PDH_STATUS(WINAPI*)(PDH_HQUERY);
+        auto pClose = reinterpret_cast<FnClose>(GetProcAddress(static_cast<HMODULE>(dll_), "PdhCloseQuery"));
+        if (pClose && query_) pClose(static_cast<PDH_HQUERY>(query_));
+        FreeLibrary(static_cast<HMODULE>(dll_));
+        dll_ = nullptr;
+        query_ = nullptr;
+        counter_ = nullptr;
+        ready_ = false;
+    }
+}
+
+int AcpiThermalMonitor::SampleMaxTempC() {
+    if (!ready_ || !dll_ || !query_ || !counter_) return -1;
+    using FnCollect = PDH_STATUS(WINAPI*)(PDH_HQUERY);
+    using FnGetArr = PDH_STATUS(WINAPI*)(PDH_HCOUNTER, DWORD, LPDWORD, LPDWORD, PPDH_FMT_COUNTERVALUE_ITEM_W);
+
+    HMODULE mod = static_cast<HMODULE>(dll_);
+    auto pCollect = reinterpret_cast<FnCollect>(GetProcAddress(mod, "PdhCollectQueryData"));
+    auto pGetArr = reinterpret_cast<FnGetArr>(GetProcAddress(mod, "PdhGetFormattedCounterArrayW"));
+    if (!pCollect || !pGetArr) return -1;
+
+    if (pCollect(static_cast<PDH_HQUERY>(query_)) != ERROR_SUCCESS) return -1;
+
+    DWORD buf_sz = 0;
+    DWORD count = 0;
+    PDH_STATUS st = pGetArr(static_cast<PDH_HCOUNTER>(counter_), PDH_FMT_DOUBLE, &buf_sz, &count, nullptr);
+    if (st != static_cast<PDH_STATUS>(PDH_MORE_DATA) || buf_sz == 0 || count == 0) return -1;
+
+    std::vector<uint8_t> buf(buf_sz);
+    auto* items = reinterpret_cast<PPDH_FMT_COUNTERVALUE_ITEM_W>(buf.data());
+    if (pGetArr(static_cast<PDH_HCOUNTER>(counter_), PDH_FMT_DOUBLE, &buf_sz, &count, items) != ERROR_SUCCESS) {
+        return -1;
+    }
+
+    int max_c = -1;
+    for (DWORD i = 0; i < count; ++i) {
+        if (items[i].FmtValue.CStatus == ERROR_SUCCESS ||
+            items[i].FmtValue.CStatus == static_cast<DWORD>(PDH_CSTATUS_NEW_DATA)) {
+            int c = ConvertAcpiKelvinToCelsius(items[i].FmtValue.doubleValue);
+            if (c > max_c) max_c = c;
+        }
+    }
+    return max_c;
+}
+
+SystemTelemetry PollSystemTelemetry(
+    CpuUsageSampler& cpu,
+    NvmlMonitor& nvml,
+    AcpiThermalMonitor* acpi_thermal) {
     SystemTelemetry st{};
     st.cpu_usage_pct = cpu.Sample();
+    if (acpi_thermal && acpi_thermal->Available()) {
+        st.cpu_temp_c = acpi_thermal->SampleMaxTempC();
+    }
 
     MEMORYSTATUSEX mem{};
     mem.dwLength = sizeof(mem);

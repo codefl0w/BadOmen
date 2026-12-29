@@ -160,6 +160,33 @@ bool ParseFanCurve(const std::wstring& text, FanCurvePoints& out) {
     return true;
 }
 
+FanCurveSensorReading ResolveFanCurveSensor(
+    int cpu_temp_c,
+    int gpu_temp_c,
+    int bios_ir_temp_c,
+    int bios_pch_temp_c,
+    int bios_vrm_temp_c) {
+    FanCurveSensorReading out{};
+    out.has_cpu_temp = (cpu_temp_c >= 15 && cpu_temp_c <= 115);
+
+    auto consider = [&](int t, const wchar_t* name) {
+        if (t >= 15 && t <= 115 && t > out.temp_c) {
+            out.temp_c = t;
+            out.source_label = std::wstring(name) + L" " + std::to_wstring(t) + L"\u00B0C";
+        }
+    };
+    consider(cpu_temp_c, L"CPU");
+    consider(gpu_temp_c, L"GPU");
+    consider(bios_ir_temp_c, L"Chassis IR");
+    consider(bios_vrm_temp_c, L"VRM");
+    consider(bios_pch_temp_c, L"PCH");
+
+    if (out.source_label.empty()) {
+        out.source_label = L"No sensor";
+    }
+    return out;
+}
+
 void FanCurveController::Reset() {
     initialized_ = false;
     last_pct_ = 0;

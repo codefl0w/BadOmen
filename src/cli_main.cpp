@@ -1,3 +1,4 @@
+#include "config.h"
 #include "hid_lighting.h"
 #include "hub_control.h"
 #include "monitor_ddc.h"
@@ -75,7 +76,7 @@ void PrintUsage() {
         << L"  badomen monitor preset <idx> <srgb|warm|neutral|cool|user>\n"
         << L"  badomen powerlimit set <pl1> <pl2> [pl4] [icc] Set BIOS CPU PL1/PL2/PL4 (W) & IccMax (A) (admin)\n"
         << L"  badomen powerlimit reset                      Reload stock BIOS power limits (admin)\n"
-        << L"  badomen cleancreek [status|start|stop]        CleanCreek reverse-fan dust cleaning (admin)\n"
+        << L"  badomen cleancreek [status|start|stop] [--profile <mode>]  CleanCreek reverse-fan dust cleaning (admin)\n"
         << L"  badomen power get | set <efficiency|balanced|performance>  Windows Power Mode (no admin)\n"
         << L"  badomen hub status | disable | enable         Inspect or cleanly disable/restore official OMEN Hub\n"
         << L"  badomen watch [--launch-gui]                  Watch OMEN Key / Fn+P / Fn+F4 BIOS events\n";
@@ -161,6 +162,9 @@ void PrintTelemetryBlock(const SystemTelemetry& tel) {
     std::wcout << L"OS / GPU Telemetry:\n";
     if (tel.cpu_usage_pct >= 0.0) {
         std::wcout << L"  CPU Usage  : " << std::fixed << std::setprecision(1) << tel.cpu_usage_pct << L"%\n";
+    }
+    if (tel.cpu_temp_c > 0) {
+        std::wcout << L"  CPU Temp   : " << tel.cpu_temp_c << L" C (ACPI Thermal Zone)\n";
     }
     std::wcout << L"  RAM        : " << tel.ram_used_mb << L" / " << tel.ram_total_mb
                << L" MB (" << tel.ram_load_pct << L"%)\n";
@@ -274,9 +278,10 @@ int CmdInfoOrStatus(bool require_bios) {
     }
 
     CpuUsageSampler cpu;
+    AcpiThermalMonitor acpi_temp;
     Sleep(120);
     NvmlMonitor nvml;
-    SystemTelemetry tel = PollSystemTelemetry(cpu, nvml);
+    SystemTelemetry tel = PollSystemTelemetry(cpu, nvml, &acpi_temp);
     std::wcout << L"\n";
     PrintTelemetryBlock(tel);
 
@@ -422,9 +427,10 @@ int CmdProbe() {
 
 int CmdSensors() {
     CpuUsageSampler cpu;
+    AcpiThermalMonitor acpi_temp;
     Sleep(150);
     NvmlMonitor nvml;
-    PrintTelemetryBlock(PollSystemTelemetry(cpu, nvml));
+    PrintTelemetryBlock(PollSystemTelemetry(cpu, nvml, &acpi_temp));
 
     HpWmiBios bios;
     std::wstring err;
@@ -500,6 +506,10 @@ int CmdPerf(const std::vector<std::wstring>& args) {
             std::wcerr << L"Error setting thermal profile: " << err << L"\n";
             return 1;
         }
+        AppConfig cfg{};
+        LoadAppConfig(cfg);
+        cfg.thermal_profile = profile;
+        SaveAppConfig(cfg);
         uint8_t sent = EncodeThermalPolicyByte(profile, ver);
         std::wcout << L"Thermal profile set to " << ThermalProfileName(profile)
                    << L" (" << ThermalPolicyVersionName(ver) << L", code 0x"
@@ -582,8 +592,15 @@ int CmdFan(const std::vector<std::wstring>& args) {
     }
 
     if (sub == L"auto") {
-        ThermalProfile profile = ThermalProfile::Balanced;
-        if (args.size() >= 3) ParseThermalProfile(args[2], profile);
+        AppConfig cfg{};
+        LoadAppConfig(cfg);
+        ThermalProfile profile = cfg.thermal_profile;
+        if (args.size() >= 3) {
+            if (!ParseThermalProfile(args[2], profile)) {
+                std::wcerr << L"Unknown profile '" << args[2] << L"'.\n";
+                return 2;
+            }
+        }
         SystemDesignData design{};
         hw.GetSystemDesignData(design, sys.baseboard_product, err);
         ThermalPolicyVersion ver = design.valid ? design.thermal_policy_version : ThermalPolicyVersion::V0;
@@ -1060,6 +1077,7 @@ int CmdRgb(const std::vector<std::wstring>& args) {
         }
 
         NvmlMonitor nvml;
+        AcpiThermalMonitor acpi_temp;
         g_stop_requested.store(false);
         SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
 
@@ -1085,14 +1103,19 @@ int CmdRgb(const std::vector<std::wstring>& args) {
 
             if (cfg.effect == RgbEffect::ThermalVitals && (elapsed - last_temp_poll) >= 1.0) {
                 last_temp_poll = elapsed;
+                int hottest = -1;
+                int ct = acpi_temp.SampleMaxTempC();
+                if (ct > hottest) hottest = ct;
                 NvidiaTelemetry nt{};
-                if (nvml.Available() && nvml.Poll(nt) && nt.temp_c > 0) {
-                    cfg.thermal_temp_c = nt.temp_c;
-                } else if (use_wmi) {
-                    BiosSensors s = hw.GetBiosSensors();
-                    if (s.ir_temp_c > 0) cfg.thermal_temp_c = s.ir_temp_c;
-                    else if (s.pch_temp_c > 0) cfg.thermal_temp_c = s.pch_temp_c;
+                if (nvml.Available() && nvml.Poll(nt) && nt.temp_c > hottest) {
+                    hottest = nt.temp_c;
                 }
+                if (use_wmi) {
+                    BiosSensors s = hw.GetBiosSensors();
+                    if (s.ir_temp_c > hottest) hottest = s.ir_temp_c;
+                    if (s.pch_temp_c > hottest) hottest = s.pch_temp_c;
+                }
+                if (hottest > 0) cfg.thermal_temp_c = hottest;
             }
 
             FourZoneColors frame = EvaluateRgbAnimation(cfg, elapsed);
@@ -1518,21 +1541,46 @@ int CmdCleanCreek(const std::vector<std::wstring>& args) {
     OmenCapabilities caps{};
     hw.ProbeCapabilities(caps, sys.baseboard_product);
 
-    std::wstring sub = (args.size() >= 2) ? ToLower(args[1]) : L"status";
+    AppConfig cfg{};
+    LoadAppConfig(cfg);
+    ThermalProfile restore_profile = cfg.thermal_profile;
+    std::wstring sub = L"status";
+    for (size_t i = 1; i < args.size(); ++i) {
+        std::wstring a = ToLower(args[i]);
+        if (a == L"--profile") {
+            if (i + 1 >= args.size() || !ParseThermalProfile(args[++i], restore_profile)) {
+                std::wcerr << L"Invalid or missing --profile value. Use: eco|cool|quiet|balanced|performance|unleashed.\n";
+                return 2;
+            }
+        } else if (a == L"status" || a == L"start" || a == L"stop") {
+            sub = a;
+        } else {
+            std::wcerr << L"Unknown option '" << args[i] << L"'. Usage: badomen cleancreek [status|start|stop] [--profile <mode>]\n";
+            return 2;
+        }
+    }
+
     if (sub == L"status") {
         std::wcout << L"CleanCreek Reverse-Fan Support:\n";
-        std::wcout << L"  Modern Reverse-Fan : "
-                   << (caps.clean_creek_supported ? (L"Yes (mask 0x" + std::to_wstring(caps.clean_creek_fan_mask) + L")") : L"No")
-                   << L"\n";
+        std::wcout << L"  Modern Reverse-Fan : ";
+        if (caps.clean_creek_supported) {
+            std::wcout << L"Yes (mask 0x" << std::hex << std::uppercase
+                       << static_cast<int>(caps.clean_creek_fan_mask) << std::dec << L")\n";
+        } else {
+            std::wcout << L"No\n";
+        }
         std::wcout << L"  Legacy CleanCreek  : " << (caps.legacy_clean_creek_supported ? L"Yes" : L"No") << L"\n";
+        std::wcout << L"  Interrupted Cycle  : " << (GetCleanCreekDirtyFlag() ? L"YES (run 'badomen cleancreek stop')" : L"No") << L"\n";
+        std::wcout << L"  Restore Profile    : " << ThermalProfileName(restore_profile) << L"\n";
         return 0;
     }
     if (sub == L"stop") {
         if (caps.clean_creek_supported) {
             hw.StopModernCleanCreek(caps.fan_count, caps.clean_creek_fan_mask,
-                                    ThermalProfile::Balanced, caps.design.thermal_policy_version, err);
+                                    restore_profile, caps.design.thermal_policy_version, err);
         }
-        std::wcout << L"CleanCreek stopped and BIOS Auto fan curve restored.\n";
+        SetCleanCreekDirtyFlag(false);
+        std::wcout << L"CleanCreek stopped and BIOS Auto restored (" << ThermalProfileName(restore_profile) << L").\n";
         return 0;
     }
     if (sub == L"start") {
@@ -1541,33 +1589,47 @@ int CmdCleanCreek(const std::vector<std::wstring>& args) {
             return 1;
         }
         CpuUsageSampler cpu;
+        AcpiThermalMonitor acpi_temp;
         NvmlMonitor nvml;
-        SystemTelemetry tel = PollSystemTelemetry(cpu, nvml);
+        SystemTelemetry tel = PollSystemTelemetry(cpu, nvml, &acpi_temp);
         BiosSensors bs = hw.GetBiosSensors();
         std::wstring reason;
-        if (!CheckCleanCreekSafety(tel.on_ac_power, tel.nv.available ? tel.nv.temp_c : -1, bs.ir_temp_c, reason)) {
+        if (!CheckCleanCreekSafety(tel.on_ac_power, tel.cpu_temp_c,
+                                   tel.nv.available ? tel.nv.temp_c : -1, bs.ir_temp_c, reason)) {
             std::wcerr << L"Safety check blocked CleanCreek: " << reason << L"\n";
             return 1;
         }
         if (caps.clean_creek_supported) {
+            SetCleanCreekDirtyFlag(true);
             if (!hw.StartModernCleanCreek(caps.fan_count, caps.clean_creek_fan_mask, 30, err)) {
+                SetCleanCreekDirtyFlag(false);
                 std::wcerr << L"Error starting CleanCreek: " << err << L"\n";
                 return 1;
             }
+            g_stop_requested.store(false);
             SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
-            std::wcout << L"CleanCreek reverse-fan cleaning active for 15s (Ctrl+C to abort)...\n";
-            for (int s = 15; s > 0 && !g_stop_requested.load(); --s) {
-                Sleep(1000);
-                tel = PollSystemTelemetry(cpu, nvml);
-                bs = hw.GetBiosSensors();
-                if (!CheckCleanCreekSafety(tel.on_ac_power, tel.nv.available ? tel.nv.temp_c : -1, bs.ir_temp_c, reason)) {
-                    std::wcerr << L"Safety abort: " << reason << L"\n";
-                    break;
+            std::wcout << L"CleanCreek reverse-fan cleaning active for 15s (Ctrl+C to abort; will restore "
+                       << ThermalProfileName(restore_profile) << L")...\n";
+            bool aborted = false;
+            for (int tick = 0; tick < 60 && !g_stop_requested.load(); ++tick) {
+                Sleep(250);
+                if ((tick % 4) == 3 && !g_stop_requested.load()) {
+                    tel = PollSystemTelemetry(cpu, nvml, &acpi_temp);
+                    bs = hw.GetBiosSensors();
+                    if (!CheckCleanCreekSafety(tel.on_ac_power, tel.cpu_temp_c,
+                                               tel.nv.available ? tel.nv.temp_c : -1, bs.ir_temp_c, reason)) {
+                        std::wcerr << L"Safety abort: " << reason << L"\n";
+                        aborted = true;
+                        break;
+                    }
                 }
             }
+            if (g_stop_requested.load()) aborted = true;
             hw.StopModernCleanCreek(caps.fan_count, caps.clean_creek_fan_mask,
-                                    ThermalProfile::Balanced, caps.design.thermal_policy_version, err);
-            std::wcout << L"CleanCreek complete. Fans restored to BIOS Auto.\n";
+                                    restore_profile, caps.design.thermal_policy_version, err);
+            SetCleanCreekDirtyFlag(false);
+            std::wcout << (aborted ? L"CleanCreek stopped early" : L"CleanCreek complete")
+                       << L". Fans restored to BIOS Auto (" << ThermalProfileName(restore_profile) << L").\n";
             return 0;
         }
         if (!hw.TriggerLegacyCleanCreek(err)) {
@@ -1577,7 +1639,7 @@ int CmdCleanCreek(const std::vector<std::wstring>& args) {
         std::wcout << L"Legacy CleanCreek triggered in BIOS.\n";
         return 0;
     }
-    std::wcerr << L"Usage: badomen cleancreek [status|start|stop]\n";
+    std::wcerr << L"Usage: badomen cleancreek [status|start|stop] [--profile <mode>]\n";
     return 2;
 }
 

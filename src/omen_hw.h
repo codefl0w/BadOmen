@@ -267,7 +267,12 @@ std::vector<uint8_t> EncodePl42Byte(uint16_t pl4_watts);
 std::vector<uint8_t> EncodeIccMaxPayload(uint16_t icc_amps);
 std::vector<uint8_t> EncodeCleanCreekStartLevels(uint8_t fan_count, uint16_t cc_mask, uint8_t speed_100rpm);
 std::vector<uint8_t> EncodeCleanCreekStopLevels(uint8_t fan_count, uint16_t cc_mask);
-bool CheckCleanCreekSafety(bool on_ac_power, int gpu_temp_c, int ir_temp_c, std::wstring& out_reason);
+bool CheckCleanCreekSafety(
+    bool on_ac_power,
+    int cpu_temp_c,
+    int gpu_temp_c,
+    int ir_temp_c,
+    std::wstring& out_reason);
 
 bool DecodeFourZoneBuffer(const std::vector<uint8_t>& buf, FourZoneColors& out);
 bool EncodeFourZoneBuffer(std::vector<uint8_t>& in_out_buf, const FourZoneColors& colors);

@@ -449,9 +449,19 @@ std::vector<uint8_t> EncodeCleanCreekStopLevels(uint8_t fan_count, uint16_t cc_m
     return lvls;
 }
 
-bool CheckCleanCreekSafety(bool on_ac_power, int gpu_temp_c, int ir_temp_c, std::wstring& out_reason) {
+bool CheckCleanCreekSafety(
+    bool on_ac_power,
+    int cpu_temp_c,
+    int gpu_temp_c,
+    int ir_temp_c,
+    std::wstring& out_reason) {
     if (!on_ac_power) {
         out_reason = L"Plug in AC power before running CleanCreek reverse-fan cleaning.";
+        return false;
+    }
+    if (cpu_temp_c >= 75) {
+        out_reason = L"CPU temperature (" + std::to_wstring(cpu_temp_c) +
+                     L"\u00B0C) is too warm (must be < 75\u00B0C).";
         return false;
     }
     if (gpu_temp_c >= 65) {

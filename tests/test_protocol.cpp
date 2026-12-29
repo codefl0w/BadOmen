@@ -340,10 +340,24 @@ int main() {
     assert(cc_stop.size() == 2 && cc_stop[0] == 0x7Fu && cc_stop[1] == 0xFFu);
 
     std::wstring cc_reason;
-    assert(CheckCleanCreekSafety(true, 50, 40, cc_reason));
-    assert(!CheckCleanCreekSafety(false, 45, 38, cc_reason));  // battery rejected
-    assert(!CheckCleanCreekSafety(true, 68, 40, cc_reason));   // warm GPU rejected
-    assert(!CheckCleanCreekSafety(true, 45, 56, cc_reason));   // warm IR rejected
+    assert(CheckCleanCreekSafety(true, 55, 50, 40, cc_reason));
+    assert(!CheckCleanCreekSafety(false, 50, 45, 38, cc_reason));  // battery rejected
+    assert(!CheckCleanCreekSafety(true, 78, 50, 40, cc_reason));   // warm CPU rejected
+    assert(!CheckCleanCreekSafety(true, 50, 68, 40, cc_reason));   // warm GPU rejected
+    assert(!CheckCleanCreekSafety(true, 50, 45, 56, cc_reason));   // warm IR rejected
+
+    // 14b. ACPI Kelvin conversion & multi-sensor FanCurve selection (CPU + GPU + BIOS)
+    assert(ConvertAcpiKelvinToCelsius(3450.0) == 72);   // 345.0 K = 71.85 C -> 72 C
+    assert(ConvertAcpiKelvinToCelsius(330.0) == 57);    // 330 K = 56.85 C -> 57 C
+    assert(ConvertAcpiKelvinToCelsius(0.0) == -1);      // invalid
+    assert(ConvertAcpiKelvinToCelsius(5000.0) == -1);   // out of sane range (>115 C)
+
+    auto sr_cpu = ResolveFanCurveSensor(88, 48, 42);
+    assert(sr_cpu.temp_c == 88 && sr_cpu.has_cpu_temp && sr_cpu.source_label.find(L"CPU") != std::wstring::npos);
+    auto sr_gpu = ResolveFanCurveSensor(62, 74, 44);
+    assert(sr_gpu.temp_c == 74 && sr_gpu.has_cpu_temp && sr_gpu.source_label.find(L"GPU") != std::wstring::npos);
+    auto sr_nocpu = ResolveFanCurveSensor(-1, 52, 46);
+    assert(sr_nocpu.temp_c == 52 && !sr_nocpu.has_cpu_temp);
 
     // 15. External Monitor DDC/CI parser helpers
     uint8_t vcp_in = 0;

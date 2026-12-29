@@ -33,6 +33,7 @@ struct NvidiaTelemetry {
 
 struct SystemTelemetry {
     double cpu_usage_pct = -1.0;
+    int cpu_temp_c = -1;   // Driverless ACPI thermal zone max temp (deg C, -1 if unavailable)
     uint64_t ram_used_mb = 0;
     uint64_t ram_total_mb = 0;
     int ram_load_pct = 0;
@@ -80,8 +81,34 @@ private:
     bool has_prev_ = false;
 };
 
-// Samples CPU, RAM, battery, and (if available) NVIDIA GPU metrics.
-SystemTelemetry PollSystemTelemetry(CpuUsageSampler& cpu, NvmlMonitor& nvml);
+// Driverless ACPI thermal zone reader via pdh.dll (\Thermal Zone Information(*)\High Precision Temperature).
+// Works without Admin and on any Windows UI language via PdhAddEnglishCounterW.
+class AcpiThermalMonitor {
+public:
+    AcpiThermalMonitor();
+    ~AcpiThermalMonitor();
+
+    AcpiThermalMonitor(const AcpiThermalMonitor&) = delete;
+    AcpiThermalMonitor& operator=(const AcpiThermalMonitor&) = delete;
+
+    bool Available() const { return ready_; }
+    int SampleMaxTempC();
+
+private:
+    void* dll_ = nullptr;
+    void* query_ = nullptr;
+    void* counter_ = nullptr;
+    bool ready_ = false;
+};
+
+// Pure helper converting PDH Thermal Zone Kelvin / deci-Kelvin readings to Celsius (-1 if invalid).
+int ConvertAcpiKelvinToCelsius(double raw_kelvin);
+
+// Samples CPU, RAM, battery, ACPI CPU thermal zone, and (if available) NVIDIA GPU metrics.
+SystemTelemetry PollSystemTelemetry(
+    CpuUsageSampler& cpu,
+    NvmlMonitor& nvml,
+    AcpiThermalMonitor* acpi_thermal = nullptr);
 
 // Primary display refresh rate queries & switching (ChangeDisplaySettingsExW).
 bool QueryPrimaryDisplayMode(DisplayModeInfo& out);

@@ -125,6 +125,7 @@ bool LoadAppConfig(AppConfig& out) {
         GetPrivateProfileIntW(L"BiosPower", L"Pl4Watts", 140, path.c_str()), 60u, 300u));
     out.bios_power.icc_max_amps = static_cast<uint16_t>(std::clamp<UINT>(
         GetPrivateProfileIntW(L"BiosPower", L"IccMaxAmps", 140, path.c_str()), 60u, 240u));
+    out.clean_creek_dirty = GetPrivateProfileIntW(L"CleanCreek", L"Active", 0, path.c_str()) != 0;
     return true;
 }
 
@@ -193,6 +194,17 @@ bool SaveAppConfig(const AppConfig& cfg) {
     write_int(L"BiosPower", L"Pl4Watts", cfg.bios_power.pl4_watts);
     write_int(L"BiosPower", L"IccMaxAmps", cfg.bios_power.icc_max_amps);
     return true;
+}
+
+bool SetCleanCreekDirtyFlag(bool dirty) {
+    std::wstring path = GetConfigFilePath();
+    return WritePrivateProfileStringW(L"CleanCreek", L"Active", dirty ? L"1" : L"0", path.c_str()) != FALSE;
+}
+
+bool GetCleanCreekDirtyFlag() {
+    std::wstring path = GetConfigFilePath();
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    return GetPrivateProfileIntW(L"CleanCreek", L"Active", 0, path.c_str()) != 0;
 }
 
 bool IsAutoStartTaskInstalled() {

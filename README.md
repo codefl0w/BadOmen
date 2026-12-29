@@ -22,7 +22,7 @@ Rather than hardcoding a single laptop model, BadOmen discovers capabilities at 
 3. **Standard USB-IF HID LampArray (`UsagePage 0x59, Usage 0x01`)**: Enumerates and controls modern per-key / LampArray RGB keyboards via `hid.dll` + `setupapi.dll` (**no Admin needed**).
 4. **Standard OS & GPU APIs (no Admin needed)**:
    - **NVIDIA NVML** (dynamically loads `nvml.dll`): GPU temp, utilization, power draw (W), VRAM usage
-   - **Win32 Telemetry**: CPU %, RAM usage, Battery % & AC/DC state
+   - **Win32 & ACPI Telemetry**: CPU %, driverless ACPI CPU temperature (`pdh.dll` `\Thermal Zone Information(*)\High Precision Temperature` via `PdhAddEnglishCounterW` on any Windows UI language), RAM usage, Battery % & AC/DC state
    - **Display Refresh Rate Switching** (`EnumDisplaySettingsExW` / `ChangeDisplaySettingsExW`)
    - **Windows Power Mode Overlay** (`powrprof.dll`: Best Power Efficiency / Balanced / Best Performance)
 5. **`root\hp\instrumentedBIOS` (`HP_BIOSSetting`)**: Optional diagnostic probe for HP models exposing enterprise BIOS settings.
@@ -86,10 +86,10 @@ cmake --build build --config Release
 Modern dark-mode **GDI+ 32-bit premultiplied ARGB** native UI with Windows 11 semi-transparent **Acrylic frosted glass** backdrop (with automatic alpha fallback and zero Direct3D/DXGI/WARP overhead), 7 sidebar pages (**Dashboard**, **Performance**, **Lighting**, **Automation**, **Device**, **GPU MUX**, **Settings**), live radial arc gauges, an interactive 5-point custom fan curve editor, an interactive glowing laptop keyboard visualizer, full CPU/GPU/RAM/Storage/OS hardware spec sheet, a click-through always-on-top **Floating Vitals HUD**, a floating semi-transparent **Fn+P** Quick Performance Switcher overlay (**Eco**, **Balanced**, **Performance**, **Unleashed**), and a custom OMEN-diamond system tray icon.
 
 **Custom Fan Curve, Smart Automation & Floating Vitals HUD**:
-- **Custom 5-Point Fan Curve** (`Performance` tab): Drag 5 `(°C -> %)` control points directly on the curve graph or load `Quiet` / `Balanced` / `Aggressive` presets. Uses 2 °C cool-down hysteresis + smooth ramp-down damping driving BIOS `0x20008 / 0x2E` (with 25s watchdog keepalive and automatic BIOS Auto restore on exit), plus hard thermal safety floors (`>= 86 °C` minimum `75%`, `>= 92 °C` forced `100%`).
+- **Custom 5-Point Fan Curve** (`Performance` tab): Drag 5 `(°C -> %)` control points directly on the curve graph or load `Quiet` / `Balanced` / `Aggressive` presets. Tracks the hottest live reading across CPU (ACPI thermal zone), NVIDIA GPU (NVML), and BIOS IR/VRM/PCH sensors (displaying the active source and warning clearly on GPU/chassis-only devices without an ACPI CPU sensor). Uses 2 °C cool-down hysteresis + smooth ramp-down damping driving BIOS `0x20008 / 0x2E` (with 25s watchdog keepalive and automatic BIOS Auto restore on exit), plus hard thermal safety floors (`>= 86 °C` minimum `75%`, `>= 92 °C` forced `100%`).
 - **Battery / AC & Game Auto-Boost** (`Automation` tab): Instant AC/Battery detection (`WM_POWERBROADCAST`) for **Auto-Hz** (e.g., `60 Hz` on battery, `240 Hz` on AC) and **Auto-Eco on Battery** (restoring previous AC profile when plugged in). **Game Auto-Boost** scans watched `.exe` names every 4s on AC using `CreateToolhelp32Snapshot` (zero input hooks, zero DLL injection, anti-cheat safe) to switch into `Performance` or `Unleashed` and restore cleanly on exit.
-- **Floating Always-on-Top Vitals HUD** (`Automation` tab, `Dashboard` header, or Tray menu): Click-through (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) per-pixel alpha glass pill (`UpdateLayeredWindow`) displaying live CPU %, GPU °C/W, RAM %, Fan RPM, and active profile badge across 4 screen corners with zero focus steal and 0 MB backing surface when hidden.
-- **BIOS CPU Power Sliders & CleanCreek** (`Performance` -> `Power & CleanCreek` sub-tab): Direct BIOS WMI sliders for `PL1`, `PL2`, `PL4` (auto-selecting 1-byte `0x29` or 2-byte `0x37` per `SystemDesignData[4] & 0x10`) and `IccMax`, plus 15-second CleanCreek reverse-fan dust cleaning with live AC and thermal (`GPU < 65 °C`, `IR < 55 °C`) safety checks.
+- **Floating Always-on-Top Vitals HUD** (`Automation` tab, `Dashboard` header, or Tray menu): Click-through (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) per-pixel alpha glass pill (`UpdateLayeredWindow`) displaying live CPU % & °C, GPU °C/W, RAM %, Fan RPM, and active profile badge across 4 screen corners with zero focus steal and 0 MB backing surface when hidden.
+- **BIOS CPU Power Sliders & CleanCreek** (`Performance` -> `Power & CleanCreek` sub-tab): Direct BIOS WMI sliders for `PL1`, `PL2`, `PL4` (auto-selecting 1-byte `0x29` or 2-byte `0x37` per `SystemDesignData[4] & 0x10`) and `IccMax`, plus 15-second CleanCreek reverse-fan dust cleaning with live AC and thermal (`CPU < 75 °C`, `GPU < 65 °C`, `IR < 55 °C`) safety checks, Windows shutdown (`WM_ENDSESSION`) stop handling, and persistent startup crash recovery if a cycle is interrupted.
 - **External Monitor DDC/CI** (`Displays` -> `External Monitors` sub-tab): Dynamically loads `dxva2.dll` on demand to control brightness, contrast, color presets (`sRGB`, `Warm`, `Neutral`, `Cool`, `User`), and input source (`DP 1/2`, `HDMI 1/2`, `USB-C`) on connected external displays without Admin.
 
 **Settings & Reversible Official OMEN Hub Control**:
@@ -111,7 +111,7 @@ Modern dark-mode **GDI+ 32-bit premultiplied ARGB** native UI with Windows 11 se
 - `Fire` - organic flickering ember palette across zones
 - `Cyber Wave` - neon Cyan / Violet / Magenta / Gold gradient wave
 - `Starlight` - twinkling starfield over deep indigo
-- `Thermal Vitals` - live temperature-reactive lighting (reads NVIDIA NVML or BIOS sensor: Blue `<45 C` -> Cyan -> Green -> Amber -> pulsing OMEN Red `>=88 C`)
+- `Thermal Vitals` - live temperature-reactive lighting (tracks hottest CPU ACPI / NVIDIA NVML / BIOS sensor: Blue `<45 C` -> Cyan -> Green -> Amber -> pulsing OMEN Red `>=88 C`)
 
 ### CLI (`build\badomen.exe`)
 
@@ -143,6 +143,7 @@ Modern dark-mode **GDI+ 32-bit premultiplied ARGB** native UI with Windows 11 se
 .\build\badomen.exe powerlimit reset
 .\build\badomen.exe cleancreek status
 .\build\badomen.exe cleancreek start
+.\build\badomen.exe cleancreek stop --profile performance
 .\build\badomen.exe gpupower get
 .\build\badomen.exe gpupower set max
 .\build\badomen.exe gpu get

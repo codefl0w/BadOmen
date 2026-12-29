@@ -278,6 +278,8 @@ struct SharedSnapshot {
     bool fan_curve_active = false;
     uint8_t fan_curve_target_pct = 0;
     int fan_curve_temp_c = 0;
+    bool fan_curve_has_cpu = false;
+    std::wstring fan_curve_source;
     bool clean_creek_running = false;
     int clean_creek_remaining_sec = 0;
 
@@ -591,6 +593,7 @@ void HardwareWorkerMain(AppState* st) {
 
     HpWmiBios bios;
     CpuUsageSampler cpu_sampler;
+    AcpiThermalMonitor acpi_thermal;
     NvmlMonitor nvml;
     std::vector<HidLightingDevice> hid_devs;
     int hid_lamp_idx = -1;
@@ -759,6 +762,15 @@ void HardwareWorkerMain(AppState* st) {
             OmenHardware hw(bios);
             hw.ProbeCapabilities(local.caps, local.sys_info.baseboard_product);
 
+            // Crash recovery: if a prior CleanCreek reverse-fan cycle was interrupted, clear it immediately.
+            if (is_initial && GetCleanCreekDirtyFlag()) {
+                if (local.caps.clean_creek_supported) {
+                    hw.StopModernCleanCreek(local.caps.fan_count, local.caps.clean_creek_fan_mask,
+                                            current_profile, local.caps.design.thermal_policy_version, err);
+                }
+                SetCleanCreekDirtyFlag(false);
+            }
+
             bool no_reboot = false;
             hw.GetGpuMode(local.current_gpu_mode, no_reboot, err);
             hw.GetMaxFan(local.max_fan_on, err);
@@ -772,11 +784,17 @@ void HardwareWorkerMain(AppState* st) {
             local.power_diag = hw.GetPowerDiagnostics();
         }
 
-        local.tel = PollSystemTelemetry(cpu_sampler, nvml);
-        if (local.tel.nv.available && local.tel.nv.temp_c > 0) {
-            local.last_temp_c = local.tel.nv.temp_c;
-        } else if (local.bios_sensors.ir_temp_c > 0) {
-            local.last_temp_c = local.bios_sensors.ir_temp_c;
+        local.tel = PollSystemTelemetry(cpu_sampler, nvml, &acpi_thermal);
+        {
+            auto sr = ResolveFanCurveSensor(
+                local.tel.cpu_temp_c,
+                local.tel.nv.available ? local.tel.nv.temp_c : -1,
+                local.bios_sensors.ir_temp_c,
+                local.bios_sensors.pch_temp_c,
+                local.bios_sensors.vrm_temp_c);
+            local.fan_curve_has_cpu = sr.has_cpu_temp;
+            local.fan_curve_source = sr.source_label;
+            if (sr.temp_c > 0) local.last_temp_c = sr.temp_c;
         }
 
         if (is_initial && st->config_loaded) {
@@ -836,19 +854,22 @@ void HardwareWorkerMain(AppState* st) {
             hw.StopModernCleanCreek(local.caps.fan_count, local.caps.clean_creek_fan_mask,
                                     current_profile, local.caps.design.thermal_policy_version, err);
         }
+        SetCleanCreekDirtyFlag(false);
         local.status_msg = msg;
     };
 
     auto step_fan_curve = [&](bool force_write) {
+        auto sr = ResolveFanCurveSensor(
+            local.tel.cpu_temp_c,
+            local.tel.nv.available ? local.tel.nv.temp_c : -1,
+            local.bios_sensors.ir_temp_c,
+            local.bios_sensors.pch_temp_c,
+            local.bios_sensors.vrm_temp_c);
+        local.fan_curve_has_cpu = sr.has_cpu_temp;
+        local.fan_curve_source = sr.source_label;
+
         if (!local.bios_ready || !local.fan_curve_active || !local.caps.fan_table.valid()) return;
-        int eff_t = -1;
-        if (local.tel.nv.available && local.tel.nv.temp_c > 0 && local.tel.nv.temp_c < 120) {
-            eff_t = local.tel.nv.temp_c;
-        }
-        if (local.bios_sensors.ir_temp_c > 0 && local.bios_sensors.ir_temp_c < 120) {
-            eff_t = std::max(eff_t, local.bios_sensors.ir_temp_c);
-        }
-        if (eff_t <= 0) eff_t = std::clamp(local.last_temp_c, 35, 95);
+        int eff_t = (sr.temp_c > 0) ? sr.temp_c : std::clamp(local.last_temp_c, 35, 95);
 
         uint8_t target_pct = curve_ctrl.Update(curve_points, eff_t);
         local.fan_curve_temp_c = eff_t;
@@ -1077,7 +1098,7 @@ void HardwareWorkerMain(AppState* st) {
                     break;
 
                 case HwCmdKind::PowerSourceChanged:
-                    local.tel = PollSystemTelemetry(cpu_sampler, nvml);
+                    local.tel = PollSystemTelemetry(cpu_sampler, nvml, &acpi_thermal);
                     QueryPrimaryDisplayMode(local.disp_info);
                     if (run_automation(false)) dirty_snap = true;
                     dirty_snap = true;
@@ -1085,7 +1106,7 @@ void HardwareWorkerMain(AppState* st) {
 
                 case HwCmdKind::SystemResumed:
                     // Re-sync EC/BIOS states that HP firmware resets across Modern Standby / Sleep.
-                    local.tel = PollSystemTelemetry(cpu_sampler, nvml);
+                    local.tel = PollSystemTelemetry(cpu_sampler, nvml, &acpi_thermal);
                     QueryPrimaryDisplayMode(local.disp_info);
                     has_last_hw_frame = false;
                     curve_last_lvls.clear();
@@ -1166,10 +1187,11 @@ void HardwareWorkerMain(AppState* st) {
                             break;
                         }
                         OmenHardware hw(bios);
-                        local.tel = PollSystemTelemetry(cpu_sampler, nvml);
+                        local.tel = PollSystemTelemetry(cpu_sampler, nvml, &acpi_thermal);
                         local.bios_sensors = hw.GetBiosSensors();
                         std::wstring reason;
                         if (!CheckCleanCreekSafety(local.tel.on_ac_power,
+                                                   local.tel.cpu_temp_c,
                                                    local.tel.nv.available ? local.tel.nv.temp_c : -1,
                                                    local.bios_sensors.ir_temp_c, reason)) {
                             local.status_msg = L"CleanCreek blocked: " + reason;
@@ -1180,6 +1202,7 @@ void HardwareWorkerMain(AppState* st) {
                             local.max_fan_on = false;
                             local.manual_fan_active = false;
                             local.fan_curve_active = false;
+                            SetCleanCreekDirtyFlag(true);
                             if (hw.StartModernCleanCreek(local.caps.fan_count, local.caps.clean_creek_fan_mask, 30, err)) {
                                 local.clean_creek_running = true;
                                 local.clean_creek_remaining_sec = 15;
@@ -1187,6 +1210,7 @@ void HardwareWorkerMain(AppState* st) {
                                 next_cc_tick = clock::now() + std::chrono::seconds(1);
                                 local.status_msg = L"CleanCreek reverse-fan dust cleaning running (15s)...";
                             } else {
+                                SetCleanCreekDirtyFlag(false);
                                 local.status_msg = L"CleanCreek start failed: " + err;
                             }
                         } else if (hw.TriggerLegacyCleanCreek(err)) {
@@ -1451,10 +1475,7 @@ void HardwareWorkerMain(AppState* st) {
 
         // 3. Periodic telemetry poll (throttles heavy ACPI BIOS calls when hidden or not needed!)
         if (now >= next_telemetry) {
-            local.tel = PollSystemTelemetry(cpu_sampler, nvml);
-            if (local.tel.nv.available && local.tel.nv.temp_c > 0) {
-                local.last_temp_c = local.tel.nv.temp_c;
-            }
+            local.tel = PollSystemTelemetry(cpu_sampler, nvml, &acpi_thermal);
 
             bool vis = st->ui_visible.load(std::memory_order_relaxed);
             int pg = st->ui_page.load(std::memory_order_relaxed);
@@ -1468,16 +1489,25 @@ void HardwareWorkerMain(AppState* st) {
                 bool need_bios_sensors =
                     (vis && pg == 1) ||
                     local.fan_curve_active ||
-                    (!local.tel.nv.available && anim_cfg.effect == RgbEffect::ThermalVitals);
+                    (!local.tel.nv.available && local.tel.cpu_temp_c < 0 && anim_cfg.effect == RgbEffect::ThermalVitals);
                 if (need_bios_sensors) {
                     local.bios_sensors = hw.GetBiosSensors();
-                    if (!local.tel.nv.available && local.bios_sensors.ir_temp_c > 0) {
-                        local.last_temp_c = local.bios_sensors.ir_temp_c;
-                    }
                 }
                 if (vis && pg == 1) {
                     local.power_diag = hw.GetPowerDiagnostics();
                 }
+            }
+
+            {
+                auto sr = ResolveFanCurveSensor(
+                    local.tel.cpu_temp_c,
+                    local.tel.nv.available ? local.tel.nv.temp_c : -1,
+                    local.bios_sensors.ir_temp_c,
+                    local.bios_sensors.pch_temp_c,
+                    local.bios_sensors.vrm_temp_c);
+                local.fan_curve_has_cpu = sr.has_cpu_temp;
+                local.fan_curve_source = sr.source_label;
+                if (sr.temp_c > 0) local.last_temp_c = sr.temp_c;
             }
 
             if (local.fan_curve_active) {
@@ -1491,13 +1521,14 @@ void HardwareWorkerMain(AppState* st) {
 
         // 4. CleanCreek 1s safety watchdog & completion timer
         if (local.clean_creek_running && now >= next_cc_tick) {
-            local.tel = PollSystemTelemetry(cpu_sampler, nvml);
+            local.tel = PollSystemTelemetry(cpu_sampler, nvml, &acpi_thermal);
             if (local.bios_ready) {
                 OmenHardware hw(bios);
                 local.bios_sensors = hw.GetBiosSensors();
             }
             std::wstring reason;
             if (!CheckCleanCreekSafety(local.tel.on_ac_power,
+                                       local.tel.cpu_temp_c,
                                        local.tel.nv.available ? local.tel.nv.temp_c : -1,
                                        local.bios_sensors.ir_temp_c, reason)) {
                 stop_clean_creek(L"CleanCreek aborted: " + reason);
@@ -2048,8 +2079,9 @@ void UpdateVitalsHud(AppState& st) {
     uint32_t max_rpm = 0;
     for (uint32_t r : u.fan_rpms) max_rpm = std::max(max_rpm, r);
     const bool show_fan = !u.fan_rpms.empty();
+    const bool show_cpu_t = (u.tel.cpu_temp_c > 0);
 
-    const float W = show_fan ? 436.0f : 356.0f;
+    const float W = (show_fan ? 436.0f : 356.0f) + (show_cpu_t ? 34.0f : 0.0f);
     const float H = 36.0f;
 
     RECT wa{};
@@ -2087,7 +2119,11 @@ void UpdateVitalsHud(AppState& st) {
     };
 
     int cpu_i = static_cast<int>(std::round(std::max(0.0, u.tel.cpu_usage_pct)));
-    draw_metric(L"CPU", std::to_wstring(cpu_i) + L"%", palette::Hex(palette::kCyan), 66.0f);
+    std::wstring cval = std::to_wstring(cpu_i) + L"%";
+    if (show_cpu_t) cval += L" " + std::to_wstring(u.tel.cpu_temp_c) + L"\u00B0C";
+    draw_metric(L"CPU", cval,
+                show_cpu_t ? palette::FromRgb(TemperatureToColor(u.tel.cpu_temp_c)) : palette::Hex(palette::kCyan),
+                show_cpu_t ? 100.0f : 66.0f);
 
     if (u.tel.nv.available && u.tel.nv.temp_c > 0) {
         std::wstring gval = std::to_wstring(u.tel.nv.temp_c) + L"\u00B0C";
@@ -2359,12 +2395,22 @@ void RenderPageDashboard(AppState& st, float x0, float x1) {
     float rad = 41.0f;
 
     double cpu_pct = std::max(0.0, u.tel.cpu_usage_pct);
-    std::wstring cpu_sub = u.tel.battery_pct >= 0
-                               ? (std::wstring(u.tel.on_ac_power ? L"AC \u2022 " : L"Battery \u2022 ") +
-                                  std::to_wstring(u.tel.battery_pct) + L"%")
-                               : L"AC Power";
+    std::wstring cpu_sub;
+    if (u.tel.cpu_temp_c > 0) {
+        cpu_sub = std::to_wstring(u.tel.cpu_temp_c) + L"\u00B0C";
+        if (u.tel.battery_pct >= 0) {
+            cpu_sub += (u.tel.on_ac_power ? L" \u2022 AC " : L" \u2022 Bat ") +
+                       std::to_wstring(u.tel.battery_pct) + L"%";
+        }
+    } else if (u.tel.battery_pct >= 0) {
+        cpu_sub = std::wstring(u.tel.on_ac_power ? L"AC \u2022 " : L"Battery \u2022 ") +
+                  std::to_wstring(u.tel.battery_pct) + L"%";
+    } else {
+        cpu_sub = L"AC Power";
+    }
     c.DrawArcGauge(x0 + col_w * 0.5f, cy, rad, static_cast<float>(cpu_pct / 100.0),
-                   palette::Hex(palette::kCyan),
+                   u.tel.cpu_temp_c > 0 ? palette::FromRgb(TemperatureToColor(u.tel.cpu_temp_c))
+                                        : palette::Hex(palette::kCyan),
                    std::to_wstring(static_cast<int>(std::round(cpu_pct))) + L"%",
                    L"CPU", cpu_sub);
 
@@ -2587,21 +2633,26 @@ void RenderPagePerformance(AppState& st, float x0, float x1) {
                  false, palette::Hex(palette::kAccent));
 
     std::wstring fmeta;
+    uint32_t fmeta_col = palette::kTextMuted;
     if (u.fan_curve_active) {
-        fmeta = L"Curve Active: " + std::to_wstring(u.fan_curve_temp_c) + L"\u00B0C -> " +
-                std::to_wstring(u.fan_curve_target_pct) + L"% (25s keepalive)";
+        fmeta = L"Curve Active (" + (u.fan_curve_source.empty() ? (std::to_wstring(u.fan_curve_temp_c) + L"\u00B0C") : u.fan_curve_source) +
+                L" -> " + std::to_wstring(u.fan_curve_target_pct) + L"%)";
+        fmeta_col = u.fan_curve_has_cpu ? palette::kAccentGlow : palette::kAmber;
+    } else if (!u.fan_curve_source.empty()) {
+        fmeta = u.fan_curve_has_cpu
+                    ? (L"Source: " + u.fan_curve_source + L" (CPU/GPU/BIOS)")
+                    : (L"GPU/Chassis only: " + u.fan_curve_source + L" (no CPU sensor)");
+        fmeta_col = u.fan_curve_has_cpu ? palette::kTextMuted : palette::kAmber;
     } else if (u.caps.fan_table.valid()) {
         fmeta = L"BIOS Table: " +
                 std::to_wstring(static_cast<unsigned>(u.caps.fan_table.MinFan0Level()) * 100u) +
-                L" \u2013 " +
+                L" - " +
                 std::to_wstring(static_cast<unsigned>(u.caps.fan_table.MaxFan0Level()) * 100u) + L" RPM";
     } else {
         fmeta = L"Drag 5 points to customize curve";
     }
-    c.DrawTextStr(fmeta, MakeRect(x0 + 376.0f, c2.top + 32.0f, x1 - 16.0f, c2.top + 60.0f),
-                  FontRole::Small,
-                  palette::Hex(u.fan_curve_active ? palette::kAccentGlow : palette::kTextMuted),
-                  TextAlign::Trailing);
+    c.DrawTextStr(fmeta, MakeRect(x0 + 374.0f, c2.top + 32.0f, x1 - 16.0f, c2.top + 60.0f),
+                  FontRole::Small, palette::Hex(fmeta_col), TextAlign::Trailing);
 
     // Left 60%: interactive 5-point custom fan curve graph
     float graph_w = std::max(340.0f, (cw - 44.0f) * 0.60f);
@@ -3593,23 +3644,27 @@ void RenderPagePerfPower(AppState& st, float x0, float x1) {
     c.DrawTextStr(cc_badge, MakeRect(x0 + 260.0f, c2.top + 10.0f, x1 - 16.0f, c2.top + 28.0f),
                   FontRole::SmallBold, palette::Hex(cc_col), TextAlign::Trailing);
 
+    int cpu_t = u.tel.cpu_temp_c;
     int gpu_t = u.tel.nv.available ? u.tel.nv.temp_c : -1;
     int ir_t = u.bios_sensors.ir_temp_c;
     std::wstring safety_reason;
-    bool safe_ok = CheckCleanCreekSafety(u.tel.on_ac_power, gpu_t, ir_t, safety_reason);
+    bool safe_ok = CheckCleanCreekSafety(u.tel.on_ac_power, cpu_t, gpu_t, ir_t, safety_reason);
 
-    float pill_w = (cw - 32.0f - 16.0f) / 3.0f;
-    const struct { const wchar_t* k; std::wstring v; uint32_t col; } cpills[3] = {
-        {L"POWER SOURCE", u.tel.on_ac_power ? L"AC Connected (OK)" : L"Battery (Plug In AC)",
+    float pill_w = (cw - 32.0f - 24.0f) / 4.0f;
+    const struct { const wchar_t* k; std::wstring v; uint32_t col; } cpills[4] = {
+        {L"POWER", u.tel.on_ac_power ? L"AC (OK)" : L"Battery",
          u.tel.on_ac_power ? palette::kGreen : palette::kAmber},
-        {L"GPU TEMP (< 65\u00B0C)",
-         gpu_t > 0 ? (std::to_wstring(gpu_t) + L"\u00B0C" + (gpu_t < 65 ? L" (OK)" : L" (Too Warm)")) : L"Idle (OK)",
+        {L"CPU (< 75\u00B0C)",
+         cpu_t > 0 ? (std::to_wstring(cpu_t) + L"\u00B0C" + (cpu_t < 75 ? L" (OK)" : L" (Warm)")) : L"N/A",
+         (cpu_t < 75) ? palette::kGreen : palette::kAccentGlow},
+        {L"GPU (< 65\u00B0C)",
+         gpu_t > 0 ? (std::to_wstring(gpu_t) + L"\u00B0C" + (gpu_t < 65 ? L" (OK)" : L" (Warm)")) : L"Idle (OK)",
          (gpu_t < 65) ? palette::kGreen : palette::kAccentGlow},
-        {L"CHASSIS IR (< 55\u00B0C)",
-         ir_t > 0 ? (std::to_wstring(ir_t) + L"\u00B0C" + (ir_t < 55 ? L" (OK)" : L" (Too Warm)")) : L"N/A (OK)",
+        {L"IR (< 55\u00B0C)",
+         ir_t > 0 ? (std::to_wstring(ir_t) + L"\u00B0C" + (ir_t < 55 ? L" (OK)" : L" (Warm)")) : L"N/A (OK)",
          (ir_t < 55) ? palette::kGreen : palette::kAccentGlow},
     };
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         float px = x0 + 16.0f + static_cast<float>(i) * (pill_w + 8.0f);
         UiRect pr = MakeRect(px, c2.top + 38.0f, px + pill_w, c2.top + 88.0f);
         c.FillRoundRect(pr, 8.0f, palette::Hex(palette::kBgControl));
@@ -4709,6 +4764,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ENDSESSION: {
             if (st && wp) {
                 PersistConfig(*st);
+                StopWorkers(*st);
                 UnregisterTrayIcon(*st);
             }
             return 0;

@@ -42,6 +42,9 @@ struct AppConfig {
 
     // BIOS Unleashed CPU power slider preferences (applied manually by user)
     BiosPowerLimits bios_power{};
+
+    // CleanCreek reverse-fan crash-recovery dirty flag
+    bool clean_creek_dirty = false;
 };
 
 // Returns %APPDATA%\BadOmen\config.ini (creates directory if needed).
@@ -50,6 +53,10 @@ std::wstring GetConfigFilePath();
 // Loads/saves user settings from/to INI file.
 bool LoadAppConfig(AppConfig& out);
 bool SaveAppConfig(const AppConfig& cfg);
+
+// Updates/reads only the CleanCreek crash-recovery flag in config.ini.
+bool SetCleanCreekDirtyFlag(bool dirty);
+bool GetCleanCreekDirtyFlag();
 
 // Checks/enables/disables elevated logon autostart via Windows Task Scheduler (zero UAC at boot).
 bool IsAutoStartTaskInstalled();
