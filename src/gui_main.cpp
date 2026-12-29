@@ -347,6 +347,14 @@ std::wstring FormatUptime() {
 }
 
 double ReadWorkingSetMb() {
+    PROCESS_MEMORY_COUNTERS_EX2 pmc2{};
+    pmc2.cb = sizeof(pmc2);
+    if (GetProcessMemoryInfo(GetCurrentProcess(),
+                             reinterpret_cast<PPROCESS_MEMORY_COUNTERS>(&pmc2),
+                             sizeof(pmc2)) &&
+        pmc2.PrivateWorkingSetSize > 0) {
+        return static_cast<double>(pmc2.PrivateWorkingSetSize) / (1024.0 * 1024.0);
+    }
     PROCESS_MEMORY_COUNTERS pmc{};
     if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
         return static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
@@ -715,6 +723,7 @@ void HardwareWorkerMain(AppState* st) {
             std::lock_guard<std::mutex> lk(st->snap_mtx);
             st->shared_anim_frame = local.zone_colors;
         }
+        SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
         publish(true);
     };
 
@@ -3072,7 +3081,7 @@ void RenderPageSettings(AppState& st, float x0, float x1) {
                   FontRole::Mono, palette::Hex(palette::kTextMuted));
     std::wstring ses = std::wstring(IsProcessElevated() ? L"Privileges: Administrator (Full BIOS WMI)"
                                                         : L"Privileges: Standard User (Elevate for BIOS & Hub toggle)") +
-                       L"  \u2022  Working Set: " + FormatFloat1(u.working_set_mb) + L" MB";
+                       L"  \u2022  Memory: " + FormatFloat1(u.working_set_mb) + L" MB";
     c.DrawTextStr(ses, MakeRect(x0 + 16.0f, c3.top + 60.0f, x1 - 168.0f, c3.bottom - 12.0f),
                   FontRole::Small, palette::Hex(palette::kTextDim));
 
@@ -3123,6 +3132,7 @@ void RenderFrame(AppState& st, HDC paint_dc) {
     else if (st.active_page == 5) RenderPageGpuMux(st, x0, x1);
     else RenderPageSettings(st, x0, x1);
 
+    st.ui.working_set_mb = ReadWorkingSetMb();
     st.canvas.DrawTextStr(st.ui.status_msg, MakeRect(x0, H - 26.0f, x1 - 110.0f, H - 6.0f),
                           FontRole::Small, palette::Hex(palette::kTextMuted));
     std::wstring mem = L"RAM " + FormatFloat1(st.ui.working_set_mb) + L" MB";

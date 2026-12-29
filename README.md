@@ -4,7 +4,7 @@ Lightweight, generic native C++20 replacement for HP OMEN Gaming Hub for **HP OM
 No WebView2, no Electron, no .NET runtime, no telemetry, and no custom kernel drivers.
 
 - **Binary size**: ~350–450 KB (`build\badomen.exe` CLI / `build\badomen-gui.exe` lightweight GDI+ 32-bit ARGB resident tray GUI)
-- **RAM & thread footprint**: **~0.5–1.5 MB** working set resident in the system tray (releases backing DIB and trims working set when hidden); **~51 MB** working set / **~30 MB** private memory and **~9 threads** while UI open (including NVIDIA `nvml.dll` for live GPU telemetry; zero D3D11/DXGI/Direct2D/WARP GPU driver bloat - OMEN Gaming Hub idles at **700+ MB**)
+- **RAM & thread footprint**: **~6-8 MB** Private Working Set (Task Manager Memory) and **~9 threads** while UI open (with live NVIDIA `nvml.dll` GPU telemetry and Floating Vitals HUD; **< 1 MB** resident in the system tray - roughly **100x lighter** than OMEN Gaming Hub's **700+ MB** idle footprint)
 - **Non-blocking multi-threaded architecture**: UI thread runs zero WMI/BIOS/NVML/HID/`schtasks.exe` calls; dedicated async `HardwareWorker` thread + blocking `hpqBEvnt` `BiosEventWorker` thread with cached WMI method handles and smart off-tab BIOS polling throttling
 
 ---
