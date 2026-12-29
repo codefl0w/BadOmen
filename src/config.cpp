@@ -80,6 +80,40 @@ bool LoadAppConfig(AppConfig& out) {
     out.close_to_tray = GetPrivateProfileIntW(L"General", L"CloseToTray", 1, path.c_str()) != 0;
     out.start_minimized = GetPrivateProfileIntW(L"General", L"StartMinimized", 0, path.c_str()) != 0;
     out.translucent_ui = GetPrivateProfileIntW(L"General", L"TranslucentUI", 1, path.c_str()) != 0;
+
+    // Custom fan curve
+    out.fan_curve_enabled = GetPrivateProfileIntW(L"FanCurve", L"Enabled", 0, path.c_str()) != 0;
+    wchar_t curve_buf[128]{};
+    GetPrivateProfileStringW(L"FanCurve", L"Points", L"", curve_buf, 128, path.c_str());
+    FanCurvePoints parsed_curve{};
+    if (ParseFanCurve(curve_buf, parsed_curve)) {
+        out.fan_curve_points = parsed_curve;
+    } else {
+        out.fan_curve_points = GetFanCurvePreset(FanCurvePreset::Balanced);
+    }
+
+    // Smart automation
+    out.automation.auto_hz_on_battery = GetPrivateProfileIntW(L"Automation", L"AutoHzOnBattery", 0, path.c_str()) != 0;
+    out.automation.ac_refresh_hz = GetPrivateProfileIntW(L"Automation", L"AcRefreshHz", 0, path.c_str());
+    out.automation.battery_refresh_hz = GetPrivateProfileIntW(L"Automation", L"BatteryRefreshHz", 0, path.c_str());
+    out.automation.auto_eco_on_battery = GetPrivateProfileIntW(L"Automation", L"AutoEcoOnBattery", 0, path.c_str()) != 0;
+    out.automation.game_boost_enabled = GetPrivateProfileIntW(L"Automation", L"GameBoostEnabled", 0, path.c_str()) != 0;
+    GetPrivateProfileStringW(L"Automation", L"GameBoostProfile", L"performance", buf, 64, path.c_str());
+    ThermalProfile boost_prof = ThermalProfile::Performance;
+    if (ParseThermalProfile(buf, boost_prof) &&
+        (boost_prof == ThermalProfile::Performance || boost_prof == ThermalProfile::Unleashed)) {
+        out.automation.game_boost_profile = boost_prof;
+    }
+    wchar_t exes_buf[1024]{};
+    DWORD exes_len = GetPrivateProfileStringW(L"Automation", L"GameBoostExes", L"", exes_buf, 1024, path.c_str());
+    if (exes_len > 0) {
+        out.automation.game_boost_exes = exes_buf;
+    }
+
+    // Floating Vitals HUD
+    out.vitals_hud_enabled = GetPrivateProfileIntW(L"VitalsHud", L"Enabled", 0, path.c_str()) != 0;
+    out.vitals_hud_corner = static_cast<uint8_t>(std::clamp<UINT>(
+        GetPrivateProfileIntW(L"VitalsHud", L"Corner", 1, path.c_str()), 0u, 3u));
     return true;
 }
 
@@ -120,6 +154,26 @@ bool SaveAppConfig(const AppConfig& cfg) {
     write_int(L"General", L"CloseToTray", cfg.close_to_tray ? 1 : 0);
     write_int(L"General", L"StartMinimized", cfg.start_minimized ? 1 : 0);
     write_int(L"General", L"TranslucentUI", cfg.translucent_ui ? 1 : 0);
+
+    // Custom fan curve
+    write_int(L"FanCurve", L"Enabled", cfg.fan_curve_enabled ? 1 : 0);
+    std::wstring curve_str = FormatFanCurve(cfg.fan_curve_points);
+    WritePrivateProfileStringW(L"FanCurve", L"Points", curve_str.c_str(), path.c_str());
+
+    // Smart automation
+    write_int(L"Automation", L"AutoHzOnBattery", cfg.automation.auto_hz_on_battery ? 1 : 0);
+    write_int(L"Automation", L"AcRefreshHz", static_cast<int>(cfg.automation.ac_refresh_hz));
+    write_int(L"Automation", L"BatteryRefreshHz", static_cast<int>(cfg.automation.battery_refresh_hz));
+    write_int(L"Automation", L"AutoEcoOnBattery", cfg.automation.auto_eco_on_battery ? 1 : 0);
+    write_int(L"Automation", L"GameBoostEnabled", cfg.automation.game_boost_enabled ? 1 : 0);
+    WritePrivateProfileStringW(L"Automation", L"GameBoostProfile",
+                               ThermalProfileName(cfg.automation.game_boost_profile), path.c_str());
+    WritePrivateProfileStringW(L"Automation", L"GameBoostExes",
+                               cfg.automation.game_boost_exes.c_str(), path.c_str());
+
+    // Floating Vitals HUD
+    write_int(L"VitalsHud", L"Enabled", cfg.vitals_hud_enabled ? 1 : 0);
+    write_int(L"VitalsHud", L"Corner", cfg.vitals_hud_corner);
     return true;
 }
 

@@ -234,6 +234,35 @@ void D2dCanvas::EndFrame() {
     impl_->paint_dc = nullptr;
 }
 
+bool D2dCanvas::BeginFrameOffscreen(int width_px, int height_px, float dpi) {
+    if (!impl_ || width_px <= 0 || height_px <= 0) return false;
+    if (!impl_->EnsureSurface(width_px, height_px)) return false;
+
+    hits_.clear();
+    impl_->paint_dc = nullptr;
+    impl_->gfx->ResetTransform();
+    float scale = dpi / 96.0f;
+    impl_->gfx->ScaleTransform(scale, scale);
+    impl_->gfx->SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+    return true;
+}
+
+bool D2dCanvas::EndFrameLayered(HWND hwnd, int x_px, int y_px, BYTE master_alpha) {
+    if (!impl_ || !impl_->mem_dc || !hwnd) return false;
+    HDC screen_dc = GetDC(nullptr);
+    POINT pt_dst{x_px, y_px};
+    POINT pt_src{0, 0};
+    SIZE sz{impl_->buf_w, impl_->buf_h};
+    BLENDFUNCTION bf{};
+    bf.BlendOp = AC_SRC_OVER;
+    bf.BlendFlags = 0;
+    bf.SourceConstantAlpha = master_alpha;
+    bf.AlphaFormat = AC_SRC_ALPHA;
+    BOOL ok = UpdateLayeredWindow(hwnd, screen_dc, &pt_dst, &sz, impl_->mem_dc, &pt_src, 0, &bf, ULW_ALPHA);
+    ReleaseDC(nullptr, screen_dc);
+    return ok != FALSE;
+}
+
 void D2dCanvas::AddHit(int id, const UiRect& r, bool enabled, bool is_slider) {
     hits_.push_back({id, r, is_slider, enabled});
 }
@@ -403,6 +432,18 @@ void D2dCanvas::DrawNavItem(
         DrawLine(cx - 8.0f, cy + 2.5f, cx - 5.5f, cy + 2.5f, ic, 1.3f);
         DrawLine(cx + 5.5f, cy - 2.5f, cx + 8.0f, cy - 2.5f, ic, 1.3f);
         DrawLine(cx + 5.5f, cy + 2.5f, cx + 8.0f, cy + 2.5f, ic, 1.3f);
+    } else if (icon_kind == 6) {
+        // Lightning bolt icon for Automation & HUD
+        Gdiplus::PointF bolt[6] = {
+            {cx + 1.5f, cy - 7.5f},
+            {cx - 5.2f, cy + 0.8f},
+            {cx - 0.2f, cy + 0.8f},
+            {cx - 1.8f, cy + 7.5f},
+            {cx + 5.2f, cy - 1.0f},
+            {cx + 0.2f, cy - 1.0f},
+        };
+        Gdiplus::SolidBrush br(ToGpColor(ic));
+        impl_->gfx->FillPolygon(&br, bolt, 6);
     } else {
         Gdiplus::Pen pen(ToGpColor(ic), 1.7f);
         impl_->gfx->DrawEllipse(&pen, cx - 4.8f, cy - 4.8f, 9.6f, 9.6f);
@@ -584,6 +625,141 @@ void D2dCanvas::DrawArcGauge(
                     MakeRect(cx - radius - 10.0f, cy + radius - 6.0f, cx + radius + 10.0f, cy + radius + 14.0f),
                     FontRole::Small, palette::Hex(palette::kTextDim), TextAlign::Center);
     }
+}
+
+UiRect D2dCanvas::DrawFanCurveEditor(
+    const UiRect& r,
+    const FanCurvePoints& pts,
+    int live_temp_c,
+    int live_target_pct,
+    bool active,
+    bool enabled,
+    int point_id_base,
+    int hovered_id,
+    int dragging_id) {
+    FillRoundRect(r, 10.0f, palette::Hex(0x11141C));
+    StrokeRoundRect(r, 10.0f, palette::Hex(active ? palette::kAccent : palette::kBorder, active ? 0.65f : 1.0f),
+                    active ? 1.3f : 1.0f);
+
+    UiRect plot = MakeRect(r.left + 40.0f, r.top + 12.0f, r.right - 14.0f, r.bottom - 20.0f);
+    float pw = std::max(10.0f, plot.right - plot.left);
+    float ph = std::max(10.0f, plot.bottom - plot.top);
+
+    auto map_x = [&](float temp_c) -> float {
+        float t = (temp_c - static_cast<float>(kFanCurveMinTempC)) /
+                  static_cast<float>(kFanCurveMaxTempC - kFanCurveMinTempC);
+        return plot.left + std::clamp(t, 0.0f, 1.0f) * pw;
+    };
+    auto map_y = [&](float pct) -> float {
+        float v = std::clamp(pct, 0.0f, 100.0f) / 100.0f;
+        return plot.bottom - v * ph;
+    };
+
+    // Subtle emergency thermal zone highlight (>= 92 C -> forced 100%)
+    float x_emerg = map_x(static_cast<float>(kFanCurveEmergencyTempC));
+    FillRect(MakeRect(x_emerg, plot.top, plot.right, plot.bottom), palette::Hex(palette::kAccent, 0.12f));
+
+    // Horizontal percentage grid lines (0%, 50%, 100%)
+    const int y_ticks[3] = {0, 50, 100};
+    for (int pct : y_ticks) {
+        float gy = map_y(static_cast<float>(pct));
+        DrawLine(plot.left, gy, plot.right, gy, palette::Hex(0x232838), 1.0f);
+        DrawTextStr(std::to_wstring(pct) + L"%",
+                    MakeRect(r.left + 2.0f, gy - 8.0f, plot.left - 5.0f, gy + 8.0f),
+                    FontRole::Small, palette::Hex(palette::kTextDim), TextAlign::Trailing);
+    }
+
+    // Vertical temperature grid lines (40, 60, 80, 95 C)
+    const int x_ticks[4] = {40, 60, 80, 95};
+    for (int tc : x_ticks) {
+        float gx = map_x(static_cast<float>(tc));
+        DrawLine(gx, plot.top, gx, plot.bottom, palette::Hex(0x232838), 1.0f);
+        DrawTextStr(std::to_wstring(tc) + L"\u00B0",
+                    MakeRect(gx - 15.0f, plot.bottom + 2.0f, gx + 15.0f, r.bottom - 1.0f),
+                    FontRole::Small, palette::Hex(palette::kTextDim), TextAlign::Center);
+    }
+
+    // Build curve polyline across full X domain [30 C .. 95 C]
+    std::vector<Gdiplus::PointF> curve_pts;
+    curve_pts.reserve(kFanCurvePointCount + 2);
+    curve_pts.push_back({plot.left, map_y(static_cast<float>(pts[0].fan_pct))});
+    for (size_t i = 0; i < kFanCurvePointCount; ++i) {
+        curve_pts.push_back({map_x(static_cast<float>(pts[i].temp_c)), map_y(static_cast<float>(pts[i].fan_pct))});
+    }
+    curve_pts.push_back({plot.right, map_y(static_cast<float>(pts[kFanCurvePointCount - 1].fan_pct))});
+
+    UiColor line_col = !enabled ? palette::Hex(0x4B5563)
+                                : (active ? palette::Hex(palette::kAccentGlow) : palette::Hex(palette::kCyan));
+
+    // Soft shaded fill beneath curve
+    std::vector<Gdiplus::PointF> fill_poly = curve_pts;
+    fill_poly.push_back({plot.right, plot.bottom});
+    fill_poly.push_back({plot.left, plot.bottom});
+    Gdiplus::LinearGradientBrush area_br(
+        Gdiplus::PointF(plot.left, plot.top),
+        Gdiplus::PointF(plot.left, plot.bottom),
+        ToGpColor({line_col.r, line_col.g, line_col.b, active ? 0.28f : 0.16f}),
+        ToGpColor({line_col.r, line_col.g, line_col.b, 0.02f}));
+    impl_->gfx->FillPolygon(&area_br, fill_poly.data(), static_cast<INT>(fill_poly.size()));
+
+    // Curve stroke
+    Gdiplus::Pen curve_pen(ToGpColor(line_col), 2.1f);
+    curve_pen.SetLineJoin(Gdiplus::LineJoinRound);
+    impl_->gfx->DrawLines(&curve_pen, curve_pts.data(), static_cast<INT>(curve_pts.size()));
+
+    // Live temperature indicator line & glowing marker
+    if (live_temp_c > 0 && live_temp_c < 120) {
+        float lx = map_x(static_cast<float>(live_temp_c));
+        int eff_pct = (live_target_pct >= 0) ? live_target_pct
+                                             : static_cast<int>(EvaluateFanCurveRaw(pts, live_temp_c));
+        float ly = map_y(static_cast<float>(eff_pct));
+
+        Gdiplus::Pen dash_pen(ToGpColor(palette::Hex(palette::kAmber, 0.70f)), 1.2f);
+        dash_pen.SetDashStyle(Gdiplus::DashStyleDash);
+        impl_->gfx->DrawLine(&dash_pen, lx, plot.top, lx, plot.bottom);
+        FillCircle(lx, ly, 5.5f, palette::Hex(palette::kAmber, 0.28f));
+        FillCircle(lx, ly, 3.0f, palette::Hex(palette::kAmber));
+    }
+
+    // 5 draggable control nodes
+    int focus_idx = -1;
+    for (size_t i = 0; i < kFanCurvePointCount; ++i) {
+        int pid = point_id_base + static_cast<int>(i);
+        float px = map_x(static_cast<float>(pts[i].temp_c));
+        float py = map_y(static_cast<float>(pts[i].fan_pct));
+        bool is_drag = (dragging_id == pid);
+        bool is_hov = (hovered_id == pid);
+        if (is_drag || is_hov) focus_idx = static_cast<int>(i);
+
+        AddHit(pid, MakeRect(px - 9.0f, py - 9.0f, px + 9.0f, py + 9.0f), enabled, true);
+
+        if (enabled && (is_drag || is_hov)) {
+            FillCircle(px, py, 9.5f, {line_col.r, line_col.g, line_col.b, 0.28f});
+        }
+        float nr = is_drag ? 5.6f : (is_hov ? 5.2f : 4.2f);
+        FillCircle(px, py, nr, enabled ? palette::Hex(0xFFFFFF) : palette::Hex(0x64748B));
+        Gdiplus::Pen ring(ToGpColor(line_col), 1.8f);
+        impl_->gfx->DrawEllipse(&ring, px - nr, py - nr, nr * 2.0f, nr * 2.0f);
+    }
+
+    // Crisp floating tooltip on hovered or actively dragged control point
+    if (focus_idx >= 0) {
+        const auto& fp = pts[static_cast<size_t>(focus_idx)];
+        float fx = map_x(static_cast<float>(fp.temp_c));
+        float fy = map_y(static_cast<float>(fp.fan_pct));
+        std::wstring tip = std::to_wstring(fp.temp_c) + L"\u00B0C \u2022 " +
+                           std::to_wstring(fp.fan_pct) + L"%";
+        float tw = 66.0f;
+        float th = 18.0f;
+        float tx = std::clamp(fx - tw * 0.5f, plot.left + 2.0f, plot.right - tw - 2.0f);
+        float ty = (fy - 26.0f >= plot.top) ? (fy - 26.0f) : (fy + 10.0f);
+        UiRect tr = MakeRect(tx, ty, tx + tw, ty + th);
+        FillRoundRect(tr, 5.0f, palette::Hex(0x0C0E14, 0.94f));
+        StrokeRoundRect(tr, 5.0f, line_col, 1.0f);
+        DrawTextStr(tip, tr, FontRole::SmallBold, palette::Hex(palette::kTextPrimary), TextAlign::Center);
+    }
+
+    return plot;
 }
 
 void D2dCanvas::DrawKeyboardVisualizer(

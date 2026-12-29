@@ -5,6 +5,7 @@
 #endif
 #include <windows.h>
 
+#include "fan_curve.h"
 #include "omen_hw.h"
 
 #include <cstdint>
@@ -115,6 +116,10 @@ public:
     bool BeginFrame(HWND hwnd, HDC paint_dc, float dpi, bool alpha_backdrop = false);
     void EndFrame();
 
+    // Offscreen per-pixel alpha frame for UpdateLayeredWindow overlays (Floating Vitals HUD).
+    bool BeginFrameOffscreen(int width_px, int height_px, float dpi);
+    bool EndFrameLayered(HWND hwnd, int x_px, int y_px, BYTE master_alpha = 255);
+
     // Hit-test registry (cleared on every BeginFrame).
     void AddHit(int id, const UiRect& r, bool enabled = true, bool is_slider = false);
     int HitTest(float x, float y, bool* out_is_slider = nullptr) const;
@@ -144,7 +149,7 @@ public:
         int id,
         const UiRect& r,
         const std::wstring& label,
-        int icon_kind,  // 0=dashboard, 1=fan, 2=keyboard, 3=device, 4=gpu, 5=settings
+        int icon_kind,  // 0=dashboard, 1=fan, 2=keyboard, 3=device, 4=gpu, 5=settings, 6=automation
         bool active,
         bool hovered);
 
@@ -193,6 +198,18 @@ public:
         const std::wstring& value_text,
         const std::wstring& label_text,
         const std::wstring& sub_text = L"");
+
+    // Interactive 5-point custom fan curve chart; returns inner plot bounds for pointer-to-value mapping.
+    UiRect DrawFanCurveEditor(
+        const UiRect& r,
+        const FanCurvePoints& pts,
+        int live_temp_c,
+        int live_target_pct,
+        bool active,
+        bool enabled,
+        int point_id_base,
+        int hovered_id,
+        int dragging_id);
 
     // Interactive glowing laptop keyboard visualizer with real keycap layout.
     void DrawKeyboardVisualizer(

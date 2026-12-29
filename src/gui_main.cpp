@@ -8,8 +8,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 
+#include "automation.h"
 #include "config.h"
 #include "d2d_ui.h"
+#include "fan_curve.h"
 #include "hid_lighting.h"
 #include "hub_control.h"
 #include "omen_hw.h"
@@ -45,6 +47,7 @@ using namespace badomen;
 
 constexpr const wchar_t* kWindowClass = L"BadOmenMainWindow";
 constexpr const wchar_t* kOsdWindowClass = L"BadOmenOsdWindow";
+constexpr const wchar_t* kHudWindowClass = L"BadOmenHudWindow";
 constexpr const wchar_t* kMutexName = L"Local\\BadOmenGuiSingleInstance";
 
 constexpr UINT_PTR kTimerOsdTick = 5;
@@ -56,6 +59,7 @@ constexpr UINT WM_APP_HW_UPDATE = WM_APP + 4;
 constexpr UINT WM_APP_ANIM_FRAME = WM_APP + 5;
 constexpr UINT WM_APP_BIOS_EVENT = WM_APP + 6;
 constexpr UINT WM_APP_GPU_RESULT = WM_APP + 7;
+constexpr UINT WM_APP_TOGGLE_HUD = WM_APP + 8;
 constexpr UINT kTrayIconId = 1;
 
 constexpr float kOsdWidthDip = 620.0f;
@@ -74,28 +78,33 @@ struct ProfileSlot {
 enum HitId : int {
     ID_NONE = 0,
 
-    // Sidebar (6 pages)
+    // Sidebar (7 pages)
     ID_NAV_DASHBOARD = 100,
     ID_NAV_PERF = 101,
     ID_NAV_LIGHTING = 102,
-    ID_NAV_DEVICE = 103,
-    ID_NAV_GPU = 104,
-    ID_NAV_SETTINGS = 105,
+    ID_NAV_AUTOMATION = 103,
+    ID_NAV_DEVICE = 104,
+    ID_NAV_GPU = 105,
+    ID_NAV_SETTINGS = 106,
     ID_BTN_ELEVATE = 110,
     ID_BTN_HIDE_TRAY = 111,
     ID_BTN_REFRESH = 112,
+    ID_BTN_DASH_HUD = 120,
 
-    // Performance & Fans
+    // Performance, Fans & Custom Curve
     ID_PERF_SLOT_BASE = 200,  // 200..203
     ID_TOGGLE_SYNC_POWER = 205,
     ID_FAN_AUTO = 210,
     ID_FAN_MAX = 211,
     ID_SLIDER_FAN = 212,
     ID_BTN_PREVIEW_OSD = 213,
+    ID_FAN_CURVE = 214,
+    ID_CURVE_PRESET_BASE = 215,  // 215..217 (Quiet, Balanced, Aggressive)
     ID_GPUPWR_MIN = 220,
     ID_GPUPWR_MED = 221,
     ID_GPUPWR_MAX = 222,
-    ID_HZ_BASE = 230,  // 230..237
+    ID_HZ_BASE = 230,          // 230..237
+    ID_CURVE_PT_BASE = 240,    // 240..244 (5 draggable points)
 
     // Lighting & Animations
     ID_KB_ZONE_BASE = 300,      // 300..303
@@ -122,6 +131,17 @@ enum HitId : int {
     ID_BTN_HUB_RECHECK = 425,
     ID_BTN_QUIT_APP = 426,
 
+    // Automation & Floating Vitals HUD
+    ID_TOGGLE_AUTO_HZ = 440,
+    ID_TOGGLE_AUTO_ECO = 441,
+    ID_TOGGLE_GAME_BOOST = 442,
+    ID_BOOST_PERF = 443,
+    ID_BOOST_UNLEASHED = 444,
+    ID_BTN_ADD_GAME_EXE = 445,
+    ID_BTN_RESET_GAME_EXES = 446,
+    ID_TOGGLE_VITALS_HUD = 450,
+    ID_HUD_CORNER_BASE = 451,  // 451..454
+
     // Floating Fn+P OSD tiles
     ID_OSD_SLOT_BASE = 600,  // 600..603
 };
@@ -129,9 +149,11 @@ enum HitId : int {
 enum TrayMenuId : UINT {
     IDM_TRAY_OPEN = 5001,
     IDM_TRAY_FNP_OSD = 5002,
+    IDM_TRAY_HUD_TOGGLE = 5003,
     IDM_TRAY_PERF_SLOT_BASE = 5010,  // 5010..5013
     IDM_TRAY_FAN_AUTO = 5020,
     IDM_TRAY_FAN_MAX = 5021,
+    IDM_TRAY_FAN_CURVE = 5022,
     IDM_TRAY_RGB_BL_OFF = 5029,
     IDM_TRAY_RGB_ANIM_BASE = 5030,   // 5030..5038
     IDM_TRAY_HZ_BASE = 5050,         // 5050..5059
@@ -148,6 +170,11 @@ enum class HwCmdKind {
     SetFanAuto,
     ToggleMaxFan,
     SetManualFan,
+    EnableFanCurve,
+    UpdateFanCurve,
+    UpdateAutomationConfig,
+    PowerSourceChanged,
+    NotifyUserHz,
     SetGpuPower,
     SetStaticColors,
     SetBacklight,
@@ -164,10 +191,13 @@ struct HwCmd {
     ThermalProfile profile = ThermalProfile::Balanced;
     bool flag = false;
     uint8_t value = 0;
+    uint32_t u32_val = 0;
     GpuPowerState gpu_power{};
     FourZoneColors colors{};
     RgbEffect effect = RgbEffect::Static;
     GpuMode gpu_mode = GpuMode::Unknown;
+    FanCurvePoints curve_points = GetFanCurvePreset(FanCurvePreset::Balanced);
+    AutomationConfig auto_cfg{};
     std::wstring text;
 };
 
@@ -188,6 +218,15 @@ struct SharedSnapshot {
     bool max_fan_on = false;
     bool manual_fan_active = false;
     uint8_t manual_fan_pct = 50;
+    bool fan_curve_active = false;
+    uint8_t fan_curve_target_pct = 0;
+    int fan_curve_temp_c = 0;
+
+    ThermalProfile effective_profile = ThermalProfile::Balanced;
+    bool auto_battery_eco_active = false;
+    bool auto_game_boost_active = false;
+    std::wstring auto_active_game;
+
     GpuPowerState gpu_power{};
     GpuMode current_gpu_mode = GpuMode::Unknown;
 
@@ -214,9 +253,11 @@ struct AppState {
 
     // UI-only rendering & interaction state (never touched by worker threads)
     D2dCanvas canvas{};
-    int active_page = 0;  // 0=Dashboard, 1=Performance, 2=Lighting, 3=Device, 4=GPU MUX, 5=Settings
+    int active_page = 0;  // 0=Dashboard, 1=Performance, 2=Lighting, 3=Automation, 4=Device, 5=GPU MUX, 6=Settings
     int hovered_id = ID_NONE;
     int dragging_slider_id = ID_NONE;
+    int dragging_curve_idx = -1;
+    UiRect curve_plot_rect{};
     bool tracking_mouse = false;
     bool main_acrylic = false;
     COLORREF custom_colors[16]{};
@@ -234,6 +275,13 @@ struct AppState {
     ULONGLONG osd_deadline_ms = 0;
     ULONGLONG osd_duration_ms = kOsdFirstShowMs;
 
+    // Floating always-on-top click-through Vitals HUD state (UI thread only)
+    HWND hud_hwnd = nullptr;
+    UINT hud_dpi = 96;
+    D2dCanvas hud_canvas{};
+    bool hud_canvas_ready = false;
+    bool hud_visible = false;
+
     // UI-thread local copy of latest snapshot + user selections
     AppConfig cfg{};
     bool config_loaded = false;
@@ -247,6 +295,7 @@ struct AppState {
     std::atomic<bool> stop_workers{false};
     std::atomic<bool> ui_visible{false};
     std::atomic<int> ui_page{0};
+    std::atomic<bool> hud_enabled{false};
 
     std::mutex snap_mtx;
     SharedSnapshot shared_snap{};
@@ -411,6 +460,8 @@ void ShowFromTray(AppState& st) {
 }
 
 void CloseOsd(AppState& st);
+void HideHud(AppState& st);
+void UpdateVitalsHud(AppState& st);
 
 void StopWorkers(AppState& st) {
     st.stop_workers.store(true, std::memory_order_release);
@@ -422,9 +473,14 @@ void StopWorkers(AppState& st) {
 void QuitApp(AppState& st) {
     st.really_quitting = true;
     CloseOsd(st);
+    HideHud(st);
     if (st.osd_hwnd) {
         DestroyWindow(st.osd_hwnd);
         st.osd_hwnd = nullptr;
+    }
+    if (st.hud_hwnd) {
+        DestroyWindow(st.hud_hwnd);
+        st.hud_hwnd = nullptr;
     }
     PersistConfig(st);
     UnregisterTrayIcon(st);
@@ -465,6 +521,19 @@ void HardwareWorkerMain(AppState* st) {
     std::vector<uint8_t> manual_fan_levels;
     ThermalProfile current_profile = st->cfg.thermal_profile;
     bool sync_win_power = st->cfg.sync_win_power;
+    local.effective_profile = current_profile;
+
+    // Custom fan curve state
+    FanCurvePoints curve_points = st->cfg.fan_curve_points;
+    SanitizeFanCurve(curve_points);
+    FanCurveController curve_ctrl;
+    std::vector<uint8_t> curve_last_lvls;
+
+    // Battery / AC & Game Auto-Boost state
+    AutomationConfig auto_cfg = st->cfg.automation;
+    std::vector<std::wstring> auto_exe_list = ParseExeWatchList(auto_cfg.game_boost_exes);
+    AutomationEngine auto_engine;
+    std::wstring cached_running_game;
 
     LARGE_INTEGER anim_freq{};
     LARGE_INTEGER anim_start{};
@@ -472,6 +541,10 @@ void HardwareWorkerMain(AppState* st) {
     QueryPerformanceCounter(&anim_start);
 
     auto publish = [&](bool post_msg = true) {
+        local.effective_profile = current_profile;
+        local.auto_battery_eco_active = auto_engine.IsBatteryEcoActive();
+        local.auto_game_boost_active = auto_engine.IsGameBoostActive();
+        local.auto_active_game = auto_engine.ActiveGameExe();
         local.working_set_mb = ReadWorkingSetMb();
         {
             std::lock_guard<std::mutex> lk(st->snap_mtx);
@@ -490,7 +563,8 @@ void HardwareWorkerMain(AppState* st) {
         OmenHardware hw(bios);
         std::wstring err;
         ThermalPolicyVersion ver = local.caps.design.thermal_policy_version;
-        if (!hw.SetThermalProfile(prof, ver, !local.manual_fan_active, err)) {
+        bool bios_fan_ctrl = (!local.manual_fan_active && !local.fan_curve_active);
+        if (!hw.SetThermalProfile(prof, ver, bios_fan_ctrl, err)) {
             local.status_msg = L"Thermal mode failed: " + err;
             return;
         }
@@ -620,6 +694,13 @@ void HardwareWorkerMain(AppState* st) {
             if (st->start_in_tray && local.bios_ready) {
                 apply_profile(st->cfg.thermal_profile, st->cfg.sync_win_power);
             }
+            if (st->cfg.fan_curve_enabled && local.bios_ready && local.caps.fan_table.valid()) {
+                local.fan_curve_active = true;
+                local.max_fan_on = false;
+                local.manual_fan_active = false;
+                curve_ctrl.Reset();
+                curve_last_lvls.clear();
+            }
             if (st->cfg.rgb_effect != RgbEffect::Static) {
                 start_anim(st->cfg.rgb_effect);
             }
@@ -643,8 +724,79 @@ void HardwareWorkerMain(AppState* st) {
 
     using clock = std::chrono::steady_clock;
     auto next_telemetry = clock::now() + std::chrono::milliseconds(2000);
-    auto next_fan_keepalive = clock::now() + std::chrono::seconds(30);
+    auto next_fan_keepalive = clock::now() + std::chrono::seconds(25);
+    auto next_game_scan = clock::now() + std::chrono::milliseconds(1500);
     auto next_anim = clock::now();
+
+    auto step_fan_curve = [&](bool force_write) {
+        if (!local.bios_ready || !local.fan_curve_active || !local.caps.fan_table.valid()) return;
+        int eff_t = -1;
+        if (local.tel.nv.available && local.tel.nv.temp_c > 0 && local.tel.nv.temp_c < 120) {
+            eff_t = local.tel.nv.temp_c;
+        }
+        if (local.bios_sensors.ir_temp_c > 0 && local.bios_sensors.ir_temp_c < 120) {
+            eff_t = std::max(eff_t, local.bios_sensors.ir_temp_c);
+        }
+        if (eff_t <= 0) eff_t = std::clamp(local.last_temp_c, 35, 95);
+
+        uint8_t target_pct = curve_ctrl.Update(curve_points, eff_t);
+        local.fan_curve_temp_c = eff_t;
+        local.fan_curve_target_pct = target_pct;
+
+        auto lvls = FanLevelsForPercent(local.caps.fan_table, target_pct);
+        if (!lvls.empty() && (force_write || lvls != curve_last_lvls || clock::now() >= next_fan_keepalive)) {
+            OmenHardware hw(bios);
+            std::wstring err;
+            if (hw.SetFanLevels(lvls, err)) {
+                curve_last_lvls = lvls;
+                next_fan_keepalive = clock::now() + std::chrono::seconds(25);
+            }
+        }
+    };
+
+    auto run_automation = [&](bool force_game_scan) {
+        auto now_t = clock::now();
+        if (auto_cfg.game_boost_enabled && local.tel.on_ac_power) {
+            if (force_game_scan || now_t >= next_game_scan) {
+                cached_running_game = FindRunningWatchedGame(auto_exe_list);
+                next_game_scan = now_t + std::chrono::seconds(4);
+            }
+        } else {
+            cached_running_game.clear();
+        }
+
+        AutomationInputs in{};
+        in.on_ac_power = local.tel.on_ac_power;
+        in.current_hz = local.disp_info.current_hz;
+        in.supported_hz = local.disp_info.supported_hz;
+        in.current_profile = current_profile;
+        in.bios_ready = local.bios_ready;
+        in.running_game_exe = cached_running_game;
+
+        AutomationActions act = auto_engine.Evaluate(auto_cfg, in);
+        bool acted = false;
+        if (act.change_hz && act.target_hz > 0) {
+            std::wstring err;
+            if (SetPrimaryDisplayRefreshRate(act.target_hz, err)) {
+                QueryPrimaryDisplayMode(local.disp_info);
+                acted = true;
+            }
+        }
+        if (act.change_profile && local.bios_ready) {
+            apply_profile(act.target_profile, sync_win_power);
+            acted = true;
+        }
+        if (!act.reason.empty()) {
+            local.status_msg = act.reason;
+            acted = true;
+        }
+        return acted;
+    };
+
+    if (local.fan_curve_active) {
+        step_fan_curve(true);
+        publish(true);
+    }
 
     while (!st->stop_workers.load(std::memory_order_acquire)) {
         // 1. Drain any pending UI commands immediately
@@ -656,7 +808,7 @@ void HardwareWorkerMain(AppState* st) {
                 if (anim_cfg.effect != RgbEffect::Static && next_anim < wake_at) {
                     wake_at = next_anim;
                 }
-                if (local.manual_fan_active && next_fan_keepalive < wake_at) {
+                if ((local.manual_fan_active || local.fan_curve_active) && next_fan_keepalive < wake_at) {
                     wake_at = next_fan_keepalive;
                 }
                 st->cmd_cv.wait_until(lk, wake_at, [&] {
@@ -691,6 +843,7 @@ void HardwareWorkerMain(AppState* st) {
 
                 case HwCmdKind::ApplyProfile:
                     sync_win_power = cmd.flag;
+                    auto_engine.NotifyUserProfile(cmd.profile, local.tel.on_ac_power);
                     apply_profile(cmd.profile, cmd.flag);
                     dirty_snap = true;
                     break;
@@ -698,6 +851,9 @@ void HardwareWorkerMain(AppState* st) {
                 case HwCmdKind::SetFanAuto:
                     if (local.bios_ready) {
                         OmenHardware hw(bios);
+                        local.fan_curve_active = false;
+                        curve_ctrl.Reset();
+                        curve_last_lvls.clear();
                         if (hw.SetFanAuto(current_profile, local.caps.design.thermal_policy_version, err)) {
                             local.max_fan_on = false;
                             local.manual_fan_active = false;
@@ -713,6 +869,11 @@ void HardwareWorkerMain(AppState* st) {
                     if (local.bios_ready && local.caps.max_fan_supported) {
                         OmenHardware hw(bios);
                         bool target = !local.max_fan_on;
+                        if (target) {
+                            local.fan_curve_active = false;
+                            curve_ctrl.Reset();
+                            curve_last_lvls.clear();
+                        }
                         if (hw.SetMaxFan(target, err)) {
                             local.max_fan_on = target;
                             if (target) local.manual_fan_active = false;
@@ -726,6 +887,9 @@ void HardwareWorkerMain(AppState* st) {
 
                 case HwCmdKind::SetManualFan:
                     if (local.bios_ready && local.caps.fan_table.valid()) {
+                        local.fan_curve_active = false;
+                        curve_ctrl.Reset();
+                        curve_last_lvls.clear();
                         local.manual_fan_pct = std::clamp<uint8_t>(cmd.value, 0, 100);
                         OmenHardware hw(bios);
                         auto lvls = FanLevelsForPercent(local.caps.fan_table, local.manual_fan_pct);
@@ -733,9 +897,9 @@ void HardwareWorkerMain(AppState* st) {
                             local.max_fan_on = false;
                             local.manual_fan_active = true;
                             manual_fan_levels = lvls;
-                            next_fan_keepalive = clock::now() + std::chrono::seconds(30);
+                            next_fan_keepalive = clock::now() + std::chrono::seconds(25);
                             wchar_t buf[96];
-                            swprintf_s(buf, L"Manual fans set to %u%% (%u RPM, 30s keepalive).",
+                            swprintf_s(buf, L"Manual fans set to %u%% (%u RPM, 25s keepalive).",
                                        static_cast<unsigned>(local.manual_fan_pct),
                                        static_cast<unsigned>(lvls[0]) * 100u);
                             local.status_msg = buf;
@@ -744,6 +908,71 @@ void HardwareWorkerMain(AppState* st) {
                         }
                         dirty_snap = true;
                     }
+                    break;
+
+                case HwCmdKind::EnableFanCurve:
+                    curve_points = cmd.curve_points;
+                    SanitizeFanCurve(curve_points);
+                    if (cmd.flag) {
+                        if (local.bios_ready && local.caps.fan_table.valid()) {
+                            OmenHardware hw(bios);
+                            if (local.max_fan_on) hw.SetMaxFan(false, err);
+                            local.max_fan_on = false;
+                            local.manual_fan_active = false;
+                            local.fan_curve_active = true;
+                            curve_ctrl.Reset();
+                            curve_last_lvls.clear();
+                            local.bios_sensors = hw.GetBiosSensors();
+                            step_fan_curve(true);
+                            wchar_t buf[96];
+                            swprintf_s(buf, L"Custom Fan Curve active (%d\u00B0C -> %u%%).",
+                                       local.fan_curve_temp_c,
+                                       static_cast<unsigned>(local.fan_curve_target_pct));
+                            local.status_msg = buf;
+                        } else {
+                            local.fan_curve_active = false;
+                            local.status_msg = L"Elevate as Admin on a BIOS-fan-table device to apply Custom Curve.";
+                        }
+                    } else {
+                        local.fan_curve_active = false;
+                        curve_ctrl.Reset();
+                        curve_last_lvls.clear();
+                        if (local.bios_ready) {
+                            OmenHardware hw(bios);
+                            hw.SetFanAuto(current_profile, local.caps.design.thermal_policy_version, err);
+                        }
+                        local.status_msg = L"Custom Fan Curve disabled (BIOS Auto restored).";
+                    }
+                    dirty_snap = true;
+                    break;
+
+                case HwCmdKind::UpdateFanCurve:
+                    curve_points = cmd.curve_points;
+                    SanitizeFanCurve(curve_points);
+                    if (local.fan_curve_active) {
+                        curve_ctrl.Reset();
+                        step_fan_curve(true);
+                        dirty_snap = true;
+                    }
+                    break;
+
+                case HwCmdKind::UpdateAutomationConfig:
+                    auto_cfg = cmd.auto_cfg;
+                    auto_exe_list = ParseExeWatchList(auto_cfg.game_boost_exes);
+                    if (run_automation(true)) dirty_snap = true;
+                    break;
+
+                case HwCmdKind::PowerSourceChanged:
+                    local.tel = PollSystemTelemetry(cpu_sampler, nvml);
+                    QueryPrimaryDisplayMode(local.disp_info);
+                    if (run_automation(false)) dirty_snap = true;
+                    dirty_snap = true;
+                    break;
+
+                case HwCmdKind::NotifyUserHz:
+                    QueryPrimaryDisplayMode(local.disp_info);
+                    auto_engine.NotifyUserHz(cmd.u32_val, local.tel.on_ac_power);
+                    dirty_snap = true;
                     break;
 
                 case HwCmdKind::SetGpuPower:
@@ -938,13 +1167,18 @@ void HardwareWorkerMain(AppState* st) {
 
             bool vis = st->ui_visible.load(std::memory_order_relaxed);
             int pg = st->ui_page.load(std::memory_order_relaxed);
+            bool hud_on = st->hud_enabled.load(std::memory_order_relaxed);
             if (local.bios_ready) {
                 OmenHardware hw(bios);
                 std::wstring err;
-                if (vis && (pg == 0 || pg == 1)) {
+                if ((vis && (pg == 0 || pg == 1)) || hud_on) {
                     hw.GetFanSpeeds(local.fan_rpms, err);
                 }
-                if ((vis && pg == 1) || (!local.tel.nv.available && anim_cfg.effect == RgbEffect::ThermalVitals)) {
+                bool need_bios_sensors =
+                    (vis && pg == 1) ||
+                    local.fan_curve_active ||
+                    (!local.tel.nv.available && anim_cfg.effect == RgbEffect::ThermalVitals);
+                if (need_bios_sensors) {
                     local.bios_sensors = hw.GetBiosSensors();
                     if (!local.tel.nv.available && local.bios_sensors.ir_temp_c > 0) {
                         local.last_temp_c = local.bios_sensors.ir_temp_c;
@@ -955,21 +1189,33 @@ void HardwareWorkerMain(AppState* st) {
                 }
             }
 
+            if (local.fan_curve_active) {
+                step_fan_curve(false);
+            }
+            run_automation(false);
+
             dirty_snap = true;
             next_telemetry = now + std::chrono::milliseconds(2000);
         }
 
-        // 4. Manual fan 30-second BIOS watchdog keepalive
+        // 4. Manual fan 25-second BIOS watchdog keepalive
         if (local.bios_ready && local.manual_fan_active && !manual_fan_levels.empty() && now >= next_fan_keepalive) {
             OmenHardware hw(bios);
             std::wstring err;
             hw.SetFanLevels(manual_fan_levels, err);
-            next_fan_keepalive = now + std::chrono::seconds(30);
+            next_fan_keepalive = now + std::chrono::seconds(25);
         }
 
         if (dirty_snap) {
             publish(true);
         }
+    }
+
+    // Safely hand fan control back to BIOS Auto when BadOmen shuts down cleanly.
+    if (local.bios_ready && (local.fan_curve_active || local.manual_fan_active)) {
+        OmenHardware hw(bios);
+        std::wstring err;
+        hw.SetFanAuto(current_profile, local.caps.design.thermal_policy_version, err);
     }
 }
 
@@ -1054,9 +1300,66 @@ void ApplyDisplayHzAction(AppState& st, uint32_t hz) {
     std::wstring err;
     if (SetPrimaryDisplayRefreshRate(hz, err)) {
         QueryPrimaryDisplayMode(st.ui.disp_info);
+        HwCmd c{};
+        c.kind = HwCmdKind::NotifyUserHz;
+        c.u32_val = hz;
+        EnqueueCmd(st, std::move(c), true);
         SetUiStatusLocal(st, L"Display refresh rate switched to " + std::to_wstring(hz) + L" Hz.");
     } else {
         SetUiStatusLocal(st, L"Display Hz switch failed: " + err);
+    }
+}
+
+void DispatchAutomationConfig(AppState& st) {
+    PersistConfig(st);
+    HwCmd c{};
+    c.kind = HwCmdKind::UpdateAutomationConfig;
+    c.auto_cfg = st.cfg.automation;
+    EnqueueCmd(st, std::move(c), true);
+}
+
+void DispatchFanCurveEnabled(AppState& st, bool enable) {
+    st.cfg.fan_curve_enabled = enable;
+    st.ui.fan_curve_active = enable && st.ui.bios_ready && st.ui.caps.fan_table.valid();
+    if (enable) {
+        st.ui.max_fan_on = false;
+        st.ui.manual_fan_active = false;
+    }
+    PersistConfig(st);
+    RequestRepaint(st);
+
+    HwCmd c{};
+    c.kind = HwCmdKind::EnableFanCurve;
+    c.flag = enable;
+    c.curve_points = st.cfg.fan_curve_points;
+    EnqueueCmd(st, std::move(c), true);
+}
+
+void DispatchFanCurvePoints(AppState& st, bool persist) {
+    if (persist) PersistConfig(st);
+    HwCmd c{};
+    c.kind = HwCmdKind::UpdateFanCurve;
+    c.curve_points = st.cfg.fan_curve_points;
+    EnqueueCmd(st, std::move(c), true);
+}
+
+void PickAndAddGameExe(AppState& st) {
+    wchar_t file_buf[MAX_PATH]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = st.hwnd;
+    ofn.lpstrFilter = L"Executables (*.exe)\0*.exe\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"Select Game Executable for Auto-Boost";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetOpenFileNameW(&ofn)) {
+        if (AddExeToWatchList(st.cfg.automation.game_boost_exes, file_buf)) {
+            DispatchAutomationConfig(st);
+            SetUiStatusLocal(st, L"Added game executable to Game Auto-Boost watch list.");
+        } else {
+            SetUiStatusLocal(st, L"Executable is already in the Game Auto-Boost watch list.");
+        }
     }
 }
 
@@ -1382,6 +1685,154 @@ void StepOsdTimer(AppState& st) {
 }
 
 // ============================================================================
+// Floating Always-on-Top Click-Through Vitals HUD (Per-Pixel Alpha Pill)
+// ============================================================================
+
+LRESULT CALLBACK HudWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void EnsureHudWindow(AppState& st) {
+    if (st.hud_hwnd) return;
+    st.hud_hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+        kHudWindowClass, L"BadOmen Vitals HUD",
+        WS_POPUP,
+        0, 0, 10, 10,
+        nullptr, nullptr, st.hinst, nullptr);
+}
+
+void HideHud(AppState& st) {
+    st.hud_enabled.store(false, std::memory_order_relaxed);
+    if (!st.hud_visible) return;
+    st.hud_visible = false;
+    if (st.hud_hwnd) ShowWindow(st.hud_hwnd, SW_HIDE);
+    st.hud_canvas.DiscardTarget();
+    if (st.hwnd && !IsWindowVisible(st.hwnd)) {
+        SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+    }
+}
+
+void UpdateVitalsHud(AppState& st) {
+    if (!st.cfg.vitals_hud_enabled) {
+        HideHud(st);
+        return;
+    }
+    EnsureHudWindow(st);
+    if (!st.hud_hwnd) return;
+    if (!st.hud_canvas_ready) {
+        st.hud_canvas_ready = st.hud_canvas.Initialize();
+        if (!st.hud_canvas_ready) return;
+    }
+
+    st.hud_enabled.store(true, std::memory_order_relaxed);
+    const auto& u = st.ui;
+    uint32_t max_rpm = 0;
+    for (uint32_t r : u.fan_rpms) max_rpm = std::max(max_rpm, r);
+    const bool show_fan = !u.fan_rpms.empty();
+
+    const float W = show_fan ? 436.0f : 356.0f;
+    const float H = 36.0f;
+
+    RECT wa{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    st.hud_dpi = GetDpiForWindow(st.hud_hwnd);
+    if (st.hud_dpi == 0) st.hud_dpi = st.dpi;
+    int w_px = MulDiv(static_cast<int>(W), static_cast<int>(st.hud_dpi), 96);
+    int h_px = MulDiv(static_cast<int>(H), static_cast<int>(st.hud_dpi), 96);
+    int pad_px = MulDiv(14, static_cast<int>(st.hud_dpi), 96);
+
+    uint8_t corner = std::clamp<uint8_t>(st.cfg.vitals_hud_corner, 0, 3);
+    int x_px = (corner == 0 || corner == 2) ? (wa.left + pad_px) : (wa.right - w_px - pad_px);
+    int y_px = (corner == 0 || corner == 1) ? (wa.top + pad_px) : (wa.bottom - h_px - pad_px);
+
+    if (!st.hud_canvas.BeginFrameOffscreen(w_px, h_px, static_cast<float>(st.hud_dpi))) return;
+    auto& c = st.hud_canvas;
+    c.Clear({0.0f, 0.0f, 0.0f, 0.0f});
+
+    // Sleek dark translucent glass pill with crisp rounded border
+    UiRect pill = MakeRect(0.75f, 0.75f, W - 0.75f, H - 0.75f);
+    c.FillRoundRect(pill, 11.0f, {0.06f, 0.07f, 0.11f, 0.86f});
+    c.StrokeRoundRect(pill, 11.0f, {0.26f, 0.30f, 0.42f, 0.90f}, 1.2f);
+
+    // OMEN diamond emblem
+    c.DrawOmenDiamond(18.0f, H * 0.5f, 6.5f);
+    c.DrawLine(31.0f, 9.0f, 31.0f, H - 9.0f, palette::Hex(palette::kBorder, 0.85f), 1.0f);
+
+    float cx = 38.0f;
+    auto draw_metric = [&](const wchar_t* tag, const std::wstring& val, UiColor val_col, float width) {
+        c.DrawTextStr(tag, MakeRect(cx, 0.0f, cx + 28.0f, H),
+                      FontRole::Small, palette::Hex(palette::kTextDim));
+        c.DrawTextStr(val, MakeRect(cx + 27.0f, 0.0f, cx + width, H),
+                      FontRole::SmallBold, val_col);
+        cx += width;
+    };
+
+    int cpu_i = static_cast<int>(std::round(std::max(0.0, u.tel.cpu_usage_pct)));
+    draw_metric(L"CPU", std::to_wstring(cpu_i) + L"%", palette::Hex(palette::kCyan), 66.0f);
+
+    if (u.tel.nv.available && u.tel.nv.temp_c > 0) {
+        std::wstring gval = std::to_wstring(u.tel.nv.temp_c) + L"\u00B0C";
+        if (u.tel.nv.power_watts >= 1.0) {
+            gval += L" " + std::to_wstring(static_cast<int>(std::round(u.tel.nv.power_watts))) + L"W";
+        }
+        draw_metric(L"GPU", gval, palette::FromRgb(TemperatureToColor(u.tel.nv.temp_c)), 104.0f);
+    } else if (u.bios_sensors.ir_temp_c > 0) {
+        draw_metric(L"SYS", std::to_wstring(u.bios_sensors.ir_temp_c) + L"\u00B0C",
+                    palette::FromRgb(TemperatureToColor(u.bios_sensors.ir_temp_c)), 104.0f);
+    } else {
+        draw_metric(L"GPU", L"Idle", palette::Hex(palette::kTextMuted), 104.0f);
+    }
+
+    draw_metric(L"RAM", std::to_wstring(u.tel.ram_load_pct) + L"%", palette::Hex(0xC084FC), 68.0f);
+
+    if (show_fan) {
+        UiColor fcol = u.max_fan_on ? palette::Hex(palette::kAccentGlow)
+                                    : (u.fan_curve_active ? palette::Hex(palette::kAmber)
+                                                          : palette::Hex(palette::kGreen));
+        draw_metric(L"FAN", std::to_wstring(max_rpm), fcol, 78.0f);
+    }
+
+    // Active profile pill badge on right edge
+    const wchar_t* ptag = L"BAL";
+    UiColor pcol = palette::Hex(palette::kCyan);
+    switch (st.cfg.thermal_profile) {
+        case ThermalProfile::Eco:         ptag = L"ECO";  pcol = palette::Hex(palette::kGreen); break;
+        case ThermalProfile::Cool:        ptag = L"COOL"; pcol = palette::Hex(palette::kCyan); break;
+        case ThermalProfile::Performance: ptag = L"PERF"; pcol = palette::Hex(palette::kAmber); break;
+        case ThermalProfile::Unleashed:   ptag = L"UNL";  pcol = palette::Hex(palette::kAccentGlow); break;
+        default: break;
+    }
+    UiRect badge = MakeRect(W - 62.0f, 7.0f, W - 10.0f, H - 7.0f);
+    c.FillRoundRect(badge, 6.0f, {pcol.r, pcol.g, pcol.b, 0.22f});
+    c.StrokeRoundRect(badge, 6.0f, pcol, 1.1f);
+    c.DrawTextStr(ptag, badge, FontRole::SmallBold, palette::Hex(0xFFFFFF), TextAlign::Center);
+
+    if (c.EndFrameLayered(st.hud_hwnd, x_px, y_px, 255)) {
+        if (!st.hud_visible) {
+            SetWindowPos(st.hud_hwnd, HWND_TOPMOST, x_px, y_px, w_px, h_px,
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            st.hud_visible = true;
+        }
+    }
+}
+
+void ToggleVitalsHud(AppState& st, bool enable) {
+    st.cfg.vitals_hud_enabled = enable;
+    st.hud_enabled.store(enable, std::memory_order_relaxed);
+    PersistConfig(st);
+    if (enable) {
+        UpdateVitalsHud(st);
+        SetUiStatusLocal(st, L"Floating always-on-top Vitals HUD enabled.");
+    } else {
+        HideHud(st);
+        SetUiStatusLocal(st, L"Floating Vitals HUD hidden.");
+    }
+}
+
+// ============================================================================
 // Tray Right-Click Context Menu
 // ============================================================================
 
@@ -1392,6 +1843,8 @@ void ShowTrayContextMenu(AppState& st) {
     AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN, L"Open BadOmen");
     SetMenuDefaultItem(menu, IDM_TRAY_OPEN, FALSE);
     AppendMenuW(menu, MF_STRING, IDM_TRAY_FNP_OSD, L"Quick Profile Switcher (Fn+P)");
+    AppendMenuW(menu, MF_STRING | (st.cfg.vitals_hud_enabled ? MF_CHECKED : 0u),
+                IDM_TRAY_HUD_TOGGLE, L"Floating Vitals HUD");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     HMENU sub_perf = CreatePopupMenu();
@@ -1405,11 +1858,14 @@ void ShowTrayContextMenu(AppState& st) {
 
     HMENU sub_fan = CreatePopupMenu();
     AppendMenuW(sub_fan, MF_STRING | (st.ui.bios_ready ? 0u : MF_GRAYED) |
-                             (!st.ui.max_fan_on && !st.ui.manual_fan_active ? MF_CHECKED : 0u),
+                             (!st.ui.max_fan_on && !st.ui.manual_fan_active && !st.ui.fan_curve_active ? MF_CHECKED : 0u),
                 IDM_TRAY_FAN_AUTO, L"BIOS Auto");
     AppendMenuW(sub_fan, MF_STRING | ((st.ui.bios_ready && st.ui.caps.max_fan_supported) ? 0u : MF_GRAYED) |
                              (st.ui.max_fan_on ? MF_CHECKED : 0u),
                 IDM_TRAY_FAN_MAX, L"Max Fan");
+    AppendMenuW(sub_fan, MF_STRING | ((st.ui.bios_ready && st.ui.caps.fan_table.valid()) ? 0u : MF_GRAYED) |
+                             (st.ui.fan_curve_active ? MF_CHECKED : 0u),
+                IDM_TRAY_FAN_CURVE, L"Custom Fan Curve");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub_fan), L"Fan Mode");
 
     HMENU sub_rgb = CreatePopupMenu();
@@ -1456,12 +1912,20 @@ void ShowTrayContextMenu(AppState& st) {
         ShowFromTray(st);
     } else if (cmd == IDM_TRAY_FNP_OSD) {
         TriggerFnPOsd(st);
+    } else if (cmd == IDM_TRAY_HUD_TOGGLE) {
+        ToggleVitalsHud(st, !st.cfg.vitals_hud_enabled);
     } else if (cmd >= IDM_TRAY_PERF_SLOT_BASE && cmd < IDM_TRAY_PERF_SLOT_BASE + 4) {
         DispatchProfile(st, slots[cmd - IDM_TRAY_PERF_SLOT_BASE].profile);
     } else if (cmd == IDM_TRAY_FAN_AUTO) {
+        st.cfg.fan_curve_enabled = false;
+        PersistConfig(st);
         EnqueueCmd(st, {HwCmdKind::SetFanAuto});
     } else if (cmd == IDM_TRAY_FAN_MAX) {
+        st.cfg.fan_curve_enabled = false;
+        PersistConfig(st);
         EnqueueCmd(st, {HwCmdKind::ToggleMaxFan});
+    } else if (cmd == IDM_TRAY_FAN_CURVE) {
+        DispatchFanCurveEnabled(st, !st.ui.fan_curve_active);
     } else if (cmd == IDM_TRAY_RGB_BL_OFF) {
         st.ui.backlight.enabled = !st.ui.backlight.enabled;
         PersistConfig(st);
@@ -1510,14 +1974,15 @@ void RenderSidebar(AppState& st, float H) {
     c.DrawTextStr(L"HP OMEN & Victus", MakeRect(56.0f, 40.0f, sw - 12.0f, 54.0f),
                   FontRole::Small, palette::Hex(palette::kTextDim));
 
-    const wchar_t* nav_labels[6] = {
-        L"Dashboard", L"Performance", L"Lighting", L"Device", L"GPU MUX", L"Settings"
+    const wchar_t* nav_labels[7] = {
+        L"Dashboard", L"Performance", L"Lighting", L"Automation", L"Device", L"GPU MUX", L"Settings"
     };
-    for (int i = 0; i < 6; ++i) {
-        float y = 70.0f + i * 39.0f;
+    const int nav_icons[7] = {0, 1, 2, 6, 3, 4, 5};
+    for (int i = 0; i < 7; ++i) {
+        float y = 70.0f + i * 38.0f;
         int id = ID_NAV_DASHBOARD + i;
-        c.DrawNavItem(id, MakeRect(12.0f, y, sw - 12.0f, y + 34.0f),
-                      nav_labels[i], i, st.active_page == i, st.hovered_id == id);
+        c.DrawNavItem(id, MakeRect(12.0f, y, sw - 12.0f, y + 33.0f),
+                      nav_labels[i], nav_icons[i], st.active_page == i, st.hovered_id == id);
     }
 
     float card_b = H - 70.0f;
@@ -1567,6 +2032,11 @@ void RenderPageDashboard(AppState& st, float x0, float x1) {
 
     UiRect c1 = MakeRect(x0, 62.0f, x1, 224.0f);
     c.DrawCard(c1, L"SYSTEM VITALS");
+    c.DrawButton(ID_BTN_DASH_HUD,
+                 MakeRect(x1 - 134.0f, c1.top + 8.0f, x1 - 14.0f, c1.top + 30.0f),
+                 st.cfg.vitals_hud_enabled ? L"Vitals HUD: ON" : L"Vitals HUD",
+                 st.cfg.vitals_hud_enabled, st.hovered_id == ID_BTN_DASH_HUD,
+                 true, false, palette::Hex(palette::kCyan));
 
     float col_w = cw / 4.0f;
     float cy = 152.0f;
@@ -1627,11 +2097,20 @@ void RenderPageDashboard(AppState& st, float x0, float x1) {
     UiRect c2 = MakeRect(x0, 236.0f, x1, 336.0f);
     c.DrawCard(c2, L"PERFORMANCE PROFILE  (Fn+P)");
     std::wstring fan_badge = u.max_fan_on ? L"Fans: Max Turbo"
-                                          : (u.manual_fan_active
-                                                 ? (L"Fans: Manual " + std::to_wstring(u.manual_fan_pct) + L"%")
-                                                 : L"Fans: BIOS Auto");
-    c.DrawTextStr(fan_badge, MakeRect(x1 - 220.0f, c2.top + 10.0f, x1 - 16.0f, c2.top + 28.0f),
-                  FontRole::SmallBold, palette::Hex(u.max_fan_on ? palette::kAmber : palette::kTextMuted),
+                                          : (u.fan_curve_active
+                                                 ? (L"Fans: Curve " + std::to_wstring(u.fan_curve_target_pct) + L"%")
+                                                 : (u.manual_fan_active
+                                                        ? (L"Fans: Manual " + std::to_wstring(u.manual_fan_pct) + L"%")
+                                                        : L"Fans: BIOS Auto"));
+    if (u.auto_game_boost_active && !u.auto_active_game.empty()) {
+        fan_badge = L"Game Boost (" + u.auto_active_game + L")  \u2022  " + fan_badge;
+    } else if (u.auto_battery_eco_active) {
+        fan_badge = L"Auto-Eco  \u2022  " + fan_badge;
+    }
+    c.DrawTextStr(fan_badge, MakeRect(x0 + 220.0f, c2.top + 10.0f, x1 - 16.0f, c2.top + 28.0f),
+                  FontRole::SmallBold,
+                  palette::Hex((u.max_fan_on || u.auto_game_boost_active) ? palette::kAmber
+                                                                          : (u.fan_curve_active ? palette::kCyan : palette::kTextMuted)),
                   TextAlign::Trailing);
 
     auto slots = GetProfileSlots(u);
@@ -1727,7 +2206,7 @@ void RenderPagePerformance(AppState& st, float x0, float x1) {
     const auto& u = st.ui;
     float cw = x1 - x0;
 
-    UiRect c1 = MakeRect(x0, 62.0f, x1, 190.0f);
+    UiRect c1 = MakeRect(x0, 62.0f, x1, 182.0f);
     c.DrawCard(c1, L"THERMAL & PERFORMANCE PROFILE");
 
     c.DrawTextStr(L"Sync Windows Power Mode",
@@ -1743,7 +2222,7 @@ void RenderPagePerformance(AppState& st, float x0, float x1) {
     for (int i = 0; i < 4; ++i) {
         int id = ID_PERF_SLOT_BASE + i;
         float px = x0 + 16.0f + i * (pw + gap);
-        c.DrawModeCard(id, MakeRect(px, c1.top + 38.0f, px + pw, c1.top + 96.0f),
+        c.DrawModeCard(id, MakeRect(px, c1.top + 34.0f, px + pw, c1.top + 88.0f),
                        slots[i].name, slots[i].sub,
                        st.cfg.thermal_profile == slots[i].profile,
                        st.hovered_id == id, u.bios_ready,
@@ -1756,15 +2235,15 @@ void RenderPagePerformance(AppState& st, float x0, float x1) {
         pfoot += L"   \u2022   BIOS ";
         pfoot += ThermalPolicyVersionName(u.caps.design.thermal_policy_version);
     }
-    c.DrawTextStr(pfoot, MakeRect(x0 + 16.0f, c1.top + 102.0f, x1 - 150.0f, c1.bottom - 6.0f),
+    c.DrawTextStr(pfoot, MakeRect(x0 + 16.0f, c1.top + 94.0f, x1 - 150.0f, c1.bottom - 5.0f),
                   FontRole::Small, palette::Hex(palette::kTextDim));
     c.DrawButton(ID_BTN_PREVIEW_OSD,
-                 MakeRect(x1 - 144.0f, c1.top + 101.0f, x1 - 16.0f, c1.bottom - 6.0f),
+                 MakeRect(x1 - 144.0f, c1.top + 93.0f, x1 - 16.0f, c1.bottom - 6.0f),
                  L"Test Fn+P OSD", false, st.hovered_id == ID_BTN_PREVIEW_OSD, true, false,
                  palette::Hex(palette::kCyan));
 
-    UiRect c2 = MakeRect(x0, 202.0f, x1, 358.0f);
-    c.DrawCard(c2, L"FAN CONTROL");
+    UiRect c2 = MakeRect(x0, 190.0f, x1, 398.0f);
+    c.DrawCard(c2, L"FAN CONTROL & CUSTOM CURVE");
 
     std::wstring rpm_hdr;
     if (!u.fan_rpms.empty()) {
@@ -1775,55 +2254,98 @@ void RenderPagePerformance(AppState& st, float x0, float x1) {
     } else {
         rpm_hdr = u.bios_ready ? L"Live RPM unavailable" : L"Elevate for live fan control";
     }
-    c.DrawTextStr(rpm_hdr, MakeRect(x0 + 140.0f, c2.top + 10.0f, x1 - 16.0f, c2.top + 28.0f),
+    c.DrawTextStr(rpm_hdr, MakeRect(x0 + 210.0f, c2.top + 10.0f, x1 - 16.0f, c2.top + 28.0f),
                   FontRole::SmallBold, palette::Hex(palette::kCyan), TextAlign::Trailing);
 
-    c.DrawButton(ID_FAN_AUTO, MakeRect(x0 + 16.0f, c2.top + 38.0f, x0 + 156.0f, c2.top + 74.0f),
-                 L"BIOS Auto", !u.max_fan_on && !u.manual_fan_active,
+    bool can_table = u.bios_ready && u.caps.fan_table.valid();
+    c.DrawButton(ID_FAN_AUTO, MakeRect(x0 + 16.0f, c2.top + 32.0f, x0 + 114.0f, c2.top + 60.0f),
+                 L"BIOS Auto", !u.max_fan_on && !u.manual_fan_active && !u.fan_curve_active,
                  st.hovered_id == ID_FAN_AUTO, u.bios_ready);
-    c.DrawButton(ID_FAN_MAX, MakeRect(x0 + 166.0f, c2.top + 38.0f, x0 + 322.0f, c2.top + 74.0f),
-                 L"Max Fan (Turbo)", u.max_fan_on,
+    c.DrawButton(ID_FAN_MAX, MakeRect(x0 + 122.0f, c2.top + 32.0f, x0 + 234.0f, c2.top + 60.0f),
+                 L"Max Fan", u.max_fan_on,
                  st.hovered_id == ID_FAN_MAX, u.bios_ready && u.caps.max_fan_supported,
                  false, palette::Hex(palette::kAmber));
+    c.DrawButton(ID_FAN_CURVE, MakeRect(x0 + 242.0f, c2.top + 32.0f, x0 + 368.0f, c2.top + 60.0f),
+                 L"Custom Curve", u.fan_curve_active,
+                 st.hovered_id == ID_FAN_CURVE, can_table,
+                 false, palette::Hex(palette::kAccent));
 
     std::wstring fmeta;
-    if (u.caps.fan_table.valid()) {
+    if (u.fan_curve_active) {
+        fmeta = L"Curve Active: " + std::to_wstring(u.fan_curve_temp_c) + L"\u00B0C -> " +
+                std::to_wstring(u.fan_curve_target_pct) + L"% (25s keepalive)";
+    } else if (u.caps.fan_table.valid()) {
         fmeta = L"BIOS Table: " +
                 std::to_wstring(static_cast<unsigned>(u.caps.fan_table.MinFan0Level()) * 100u) +
                 L" \u2013 " +
                 std::to_wstring(static_cast<unsigned>(u.caps.fan_table.MaxFan0Level()) * 100u) + L" RPM";
-        if (u.manual_fan_active) fmeta += L"  (30s keepalive)";
     } else {
-        fmeta = L"Manual fan curve requires BIOS fan table";
+        fmeta = L"Drag 5 points to customize curve";
     }
-    c.DrawTextStr(fmeta, MakeRect(x0 + 336.0f, c2.top + 38.0f, x1 - 16.0f, c2.top + 74.0f),
-                  FontRole::Small, palette::Hex(palette::kTextMuted), TextAlign::Trailing);
+    c.DrawTextStr(fmeta, MakeRect(x0 + 376.0f, c2.top + 32.0f, x1 - 16.0f, c2.top + 60.0f),
+                  FontRole::Small,
+                  palette::Hex(u.fan_curve_active ? palette::kAccentGlow : palette::kTextMuted),
+                  TextAlign::Trailing);
 
-    bool can_slider = u.bios_ready && u.caps.fan_table.valid();
-    c.DrawTextStr(L"Manual Fan Override",
-                  MakeRect(x0 + 16.0f, c2.top + 88.0f, x0 + 240.0f, c2.top + 108.0f),
-                  FontRole::BodyBold,
-                  palette::Hex(can_slider ? palette::kTextPrimary : palette::kTextDim));
+    // Left 60%: interactive 5-point custom fan curve graph
+    float graph_w = std::max(340.0f, (cw - 44.0f) * 0.60f);
+    UiRect graph_r = MakeRect(x0 + 16.0f, c2.top + 68.0f, x0 + 16.0f + graph_w, c2.bottom - 10.0f);
+    int live_t = u.fan_curve_active ? u.fan_curve_temp_c : u.last_temp_c;
+    int live_pct = u.fan_curve_active ? static_cast<int>(u.fan_curve_target_pct) : -1;
+    int drag_pt_id = (st.dragging_curve_idx >= 0) ? (ID_CURVE_PT_BASE + st.dragging_curve_idx) : ID_NONE;
+    st.curve_plot_rect = c.DrawFanCurveEditor(
+        graph_r, st.cfg.fan_curve_points, live_t, live_pct,
+        u.fan_curve_active, true, ID_CURVE_PT_BASE, st.hovered_id, drag_pt_id);
 
+    // Right 40%: Curve Presets + Fixed Manual Fan Override slider + thermal safety note
+    float rx0 = graph_r.right + 12.0f;
+    float rw = x1 - 16.0f - rx0;
+    FanCurvePreset active_preset = DetectFanCurvePreset(st.cfg.fan_curve_points);
+
+    c.DrawTextStr(L"CURVE PRESETS",
+                  MakeRect(rx0, c2.top + 66.0f, rx0 + 130.0f, c2.top + 82.0f),
+                  FontRole::Section, palette::Hex(palette::kTextDim));
+    c.DrawTextStr(FanCurvePresetName(active_preset),
+                  MakeRect(rx0 + 130.0f, c2.top + 66.0f, x1 - 16.0f, c2.top + 82.0f),
+                  FontRole::SmallBold, palette::Hex(palette::kCyan), TextAlign::Trailing);
+
+    const wchar_t* cp_names[3] = {L"Quiet", L"Balanced", L"Aggressive"};
+    float cp_w = (rw - 12.0f) / 3.0f;
+    for (int i = 0; i < 3; ++i) {
+        int id = ID_CURVE_PRESET_BASE + i;
+        float bx = rx0 + i * (cp_w + 6.0f);
+        c.DrawButton(id, MakeRect(bx, c2.top + 86.0f, bx + cp_w, c2.top + 112.0f),
+                     cp_names[i], static_cast<int>(active_preset) == i,
+                     st.hovered_id == id, true, false, palette::Hex(palette::kCyan));
+    }
+
+    c.DrawTextStr(L"Fixed Manual",
+                  MakeRect(rx0, c2.top + 120.0f, rx0 + 100.0f, c2.top + 138.0f),
+                  FontRole::SmallBold,
+                  palette::Hex(can_table ? palette::kTextPrimary : palette::kTextDim));
     std::wstring target_str = L"Inactive";
-    if (can_slider) {
+    if (can_table) {
         auto lvls = FanLevelsForPercent(u.caps.fan_table, u.manual_fan_pct);
         if (!lvls.empty()) {
-            target_str = std::to_wstring(u.manual_fan_pct) + L"%  (" +
+            target_str = std::to_wstring(u.manual_fan_pct) + L"% (" +
                          std::to_wstring(static_cast<unsigned>(lvls[0]) * 100u) + L" RPM)";
         }
     }
-    c.DrawTextStr(target_str, MakeRect(x1 - 200.0f, c2.top + 88.0f, x1 - 16.0f, c2.top + 108.0f),
+    c.DrawTextStr(target_str, MakeRect(rx0 + 96.0f, c2.top + 120.0f, x1 - 16.0f, c2.top + 138.0f),
                   FontRole::SmallBold,
                   palette::Hex(u.manual_fan_active ? palette::kAccentGlow : palette::kTextMuted),
                   TextAlign::Trailing);
 
-    c.DrawSlider(ID_SLIDER_FAN, MakeRect(x0 + 16.0f, c2.top + 112.0f, x1 - 16.0f, c2.bottom - 12.0f),
+    c.DrawSlider(ID_SLIDER_FAN, MakeRect(rx0, c2.top + 138.0f, x1 - 16.0f, c2.top + 164.0f),
                  static_cast<float>(u.manual_fan_pct) / 100.0f,
                  st.hovered_id == ID_SLIDER_FAN, st.dragging_slider_id == ID_SLIDER_FAN,
-                 can_slider, palette::Hex(palette::kAccent));
+                 can_table, palette::Hex(palette::kAccent));
 
-    UiRect c3 = MakeRect(x0, 370.0f, x1, 470.0f);
+    c.DrawTextStr(L"Safety floor: \u226586\u00B0C min 75% \u2022 \u226592\u00B0C 100%",
+                  MakeRect(rx0, c2.top + 170.0f, x1 - 16.0f, c2.bottom - 8.0f),
+                  FontRole::Small, palette::Hex(palette::kTextDim));
+
+    UiRect c3 = MakeRect(x0, 406.0f, x1, 498.0f);
     c.DrawCard(c3, L"GPU POWER BUDGET (cTGP & DYNAMIC BOOST)");
     bool can_gp = u.bios_ready && u.caps.gpu_power_supported;
     float gw = (cw - 32.0f - 20.0f) / 3.0f;
@@ -1834,12 +2356,12 @@ void RenderPagePerformance(AppState& st, float x0, float x1) {
     };
     for (int i = 0; i < 3; ++i) {
         float gx = x0 + 16.0f + i * (gw + 10.0f);
-        c.DrawModeCard(gcards[i].id, MakeRect(gx, c3.top + 36.0f, gx + gw, c3.bottom - 12.0f),
+        c.DrawModeCard(gcards[i].id, MakeRect(gx, c3.top + 32.0f, gx + gw, c3.bottom - 8.0f),
                        gcards[i].title, gcards[i].sub, can_gp && gcards[i].active,
                        st.hovered_id == gcards[i].id, can_gp);
     }
 
-    UiRect c4 = MakeRect(x0, 482.0f, x1, 568.0f);
+    UiRect c4 = MakeRect(x0, 506.0f, x1, 582.0f);
     c.DrawCard(c4, L"BIOS SENSORS & POWER DIAGNOSTICS");
     if (u.bios_ready) {
         std::wstring srow;
@@ -1877,14 +2399,149 @@ void RenderPagePerformance(AppState& st, float x0, float x1) {
         }
         if (prow.empty()) prow = L"Power diagnostics ready.";
 
-        c.DrawTextStr(srow, MakeRect(x0 + 16.0f, c4.top + 36.0f, x1 - 16.0f, c4.top + 56.0f),
+        c.DrawTextStr(srow, MakeRect(x0 + 16.0f, c4.top + 30.0f, x1 - 16.0f, c4.top + 50.0f),
                       FontRole::Mono, palette::Hex(palette::kTextPrimary));
-        c.DrawTextStr(prow, MakeRect(x0 + 16.0f, c4.top + 58.0f, x1 - 16.0f, c4.bottom - 8.0f),
+        c.DrawTextStr(prow, MakeRect(x0 + 16.0f, c4.top + 50.0f, x1 - 16.0f, c4.bottom - 6.0f),
                       FontRole::Small, palette::Hex(palette::kTextMuted));
     } else {
         c.DrawTextStr(L"Run as Administrator to read live BIOS thermal sensors, AC adapter wattage, and OCP/OTP flags.",
-                      MakeRect(x0 + 16.0f, c4.top + 40.0f, x1 - 16.0f, c4.bottom - 10.0f),
+                      MakeRect(x0 + 16.0f, c4.top + 34.0f, x1 - 16.0f, c4.bottom - 8.0f),
                       FontRole::Small, palette::Hex(palette::kTextDim));
+    }
+}
+
+void RenderPageAutomation(AppState& st, float x0, float x1) {
+    auto& c = st.canvas;
+    const auto& u = st.ui;
+    const auto& ac = st.cfg.automation;
+
+    // Card 1: Battery & AC Power Automation
+    UiRect c1 = MakeRect(x0, 62.0f, x1, 196.0f);
+    c.DrawCard(c1, L"BATTERY & AC POWER AUTOMATION");
+
+    std::wstring pwr_badge = u.tel.on_ac_power ? L"AC Power" : L"Battery Power";
+    if (u.disp_info.current_hz > 0) pwr_badge += L" \u2022 " + std::to_wstring(u.disp_info.current_hz) + L" Hz";
+    if (u.auto_battery_eco_active) pwr_badge += L" \u2022 Auto-Eco";
+    c.DrawTextStr(pwr_badge, MakeRect(x0 + 260.0f, c1.top + 10.0f, x1 - 16.0f, c1.top + 28.0f),
+                  FontRole::SmallBold, palette::Hex(u.tel.on_ac_power ? palette::kCyan : palette::kGreen),
+                  TextAlign::Trailing);
+
+    uint32_t dc_hz = ResolveBatteryRefreshHz(u.disp_info.supported_hz, ac.battery_refresh_hz);
+    uint32_t ac_hz = ResolveAcRefreshHz(u.disp_info.supported_hz, ac.ac_refresh_hz, 0);
+    std::wstring hz_desc = L"Automatically drops refresh rate on battery and restores max Hz on AC";
+    if (dc_hz > 0 && ac_hz > 0) {
+        hz_desc = L"Switches to " + std::to_wstring(dc_hz) + L" Hz on Battery and restores " +
+                  std::to_wstring(ac_hz) + L" Hz on AC (instant on plug/unplug)";
+    }
+
+    auto draw_row = [&](float ry, int toggle_id, const wchar_t* title, const std::wstring& desc,
+                        bool checked, bool enabled, bool divider) {
+        c.DrawTextStr(title, MakeRect(x0 + 16.0f, ry, x1 - 76.0f, ry + 18.0f),
+                      FontRole::BodyBold,
+                      palette::Hex(enabled ? palette::kTextPrimary : palette::kTextMuted));
+        c.DrawTextStr(desc, MakeRect(x0 + 16.0f, ry + 18.0f, x1 - 76.0f, ry + 35.0f),
+                      FontRole::Small, palette::Hex(palette::kTextMuted));
+        c.DrawToggle(toggle_id, MakeRect(x1 - 58.0f, ry + 6.0f, x1 - 16.0f, ry + 28.0f),
+                     checked, st.hovered_id == toggle_id, enabled);
+        if (divider) {
+            c.DrawLine(x0 + 16.0f, ry + 42.0f, x1 - 16.0f, ry + 42.0f, palette::Hex(palette::kBorder, 0.7f), 1.0f);
+        }
+    };
+
+    draw_row(c1.top + 34.0f, ID_TOGGLE_AUTO_HZ,
+             L"Auto-switch Display Refresh Rate on Battery / AC",
+             hz_desc, ac.auto_hz_on_battery, true, true);
+
+    draw_row(c1.top + 84.0f, ID_TOGGLE_AUTO_ECO,
+             L"Auto-switch to Eco Profile on Battery",
+             u.bios_ready
+                 ? L"Enables Eco + efficiency power mode on battery and restores your previous AC profile"
+                 : L"Requires Admin \u2022 Click Elevate to switch BIOS thermal profiles automatically",
+             ac.auto_eco_on_battery, u.bios_ready, false);
+
+    // Card 2: Game Auto-Boost
+    UiRect c2 = MakeRect(x0, 208.0f, x1, 410.0f);
+    c.DrawCard(c2, L"GAME AUTO-BOOST (ZERO HOOKS / ANTI-CHEAT SAFE)");
+
+    auto watch_list = ParseExeWatchList(ac.game_boost_exes);
+    std::wstring gb_badge = u.auto_game_boost_active
+                                ? (L"Boosting: " + u.auto_active_game)
+                                : (ac.game_boost_enabled
+                                       ? (L"Watching " + std::to_wstring(watch_list.size()) + L" games (AC only)")
+                                       : L"Disabled");
+    c.DrawTextStr(gb_badge, MakeRect(x0 + 340.0f, c2.top + 10.0f, x1 - 16.0f, c2.top + 28.0f),
+                  FontRole::SmallBold,
+                  palette::Hex(u.auto_game_boost_active ? palette::kGreen
+                                                        : (ac.game_boost_enabled ? palette::kCyan : palette::kTextDim)),
+                  TextAlign::Trailing);
+
+    draw_row(c2.top + 34.0f, ID_TOGGLE_GAME_BOOST,
+             L"Auto-boost Thermal Profile When Game Launches",
+             L"Uses lightweight 4s process snapshot on AC only \u2022 restores prior profile on exit",
+             ac.game_boost_enabled, u.bios_ready, true);
+
+    c.DrawTextStr(L"Boost Target Profile",
+                  MakeRect(x0 + 16.0f, c2.top + 86.0f, x0 + 180.0f, c2.top + 114.0f),
+                  FontRole::SmallBold, palette::Hex(palette::kTextMuted));
+    c.DrawButton(ID_BOOST_PERF, MakeRect(x0 + 184.0f, c2.top + 86.0f, x0 + 314.0f, c2.top + 114.0f),
+                 L"Performance", ac.game_boost_profile == ThermalProfile::Performance,
+                 st.hovered_id == ID_BOOST_PERF, u.bios_ready, false, palette::Hex(palette::kAmber));
+    bool can_unl = u.bios_ready && u.caps.design.extreme_mode_supported;
+    c.DrawButton(ID_BOOST_UNLEASHED, MakeRect(x0 + 322.0f, c2.top + 86.0f, x0 + 452.0f, c2.top + 114.0f),
+                 L"Unleashed", ac.game_boost_profile == ThermalProfile::Unleashed,
+                 st.hovered_id == ID_BOOST_UNLEASHED, can_unl, false, palette::Hex(palette::kAccent));
+
+    // Watched executables list & Add / Reset buttons
+    UiRect list_r = MakeRect(x0 + 16.0f, c2.top + 124.0f, x1 - 226.0f, c2.bottom - 12.0f);
+    c.FillRoundRect(list_r, 8.0f, palette::Hex(palette::kBgControl));
+    c.StrokeRoundRect(list_r, 8.0f, palette::Hex(palette::kBorder), 1.0f);
+    c.DrawTextStr(L"WATCHED EXECUTABLES (" + std::to_wstring(watch_list.size()) + L") \u2022 EDITABLE IN CONFIG.INI",
+                  MakeRect(list_r.left + 10.0f, list_r.top + 6.0f, list_r.right - 10.0f, list_r.top + 22.0f),
+                  FontRole::Section, palette::Hex(palette::kTextDim));
+    c.DrawTextStr(ac.game_boost_exes.empty() ? L"(None configured)" : ac.game_boost_exes,
+                  MakeRect(list_r.left + 10.0f, list_r.top + 24.0f, list_r.right - 10.0f, list_r.bottom - 6.0f),
+                  FontRole::Mono, palette::Hex(palette::kTextPrimary));
+
+    c.DrawButton(ID_BTN_ADD_GAME_EXE,
+                 MakeRect(x1 - 216.0f, c2.top + 124.0f, x1 - 96.0f, c2.top + 156.0f),
+                 L"Add Game...", false, st.hovered_id == ID_BTN_ADD_GAME_EXE, true, false,
+                 palette::Hex(palette::kCyan));
+    c.DrawButton(ID_BTN_RESET_GAME_EXES,
+                 MakeRect(x1 - 88.0f, c2.top + 124.0f, x1 - 16.0f, c2.top + 156.0f),
+                 L"Reset", false, st.hovered_id == ID_BTN_RESET_GAME_EXES);
+    c.DrawTextStr(L"Paused on battery",
+                  MakeRect(x1 - 216.0f, c2.top + 162.0f, x1 - 16.0f, c2.bottom - 10.0f),
+                  FontRole::Small, palette::Hex(palette::kTextDim), TextAlign::Center);
+
+    // Card 3: Floating Always-on-Top Vitals HUD
+    UiRect c3 = MakeRect(x0, 422.0f, x1, 574.0f);
+    c.DrawCard(c3, L"FLOATING ALWAYS-ON-TOP VITALS HUD");
+
+    const wchar_t* corner_names[4] = {L"Top-Left", L"Top-Right", L"Bottom-Left", L"Bottom-Right"};
+    std::wstring hud_badge = st.cfg.vitals_hud_enabled
+                                 ? (L"Visible (" + std::wstring(corner_names[std::clamp<uint8_t>(st.cfg.vitals_hud_corner, 0, 3)]) + L")")
+                                 : L"Hidden (0 MB surface)";
+    c.DrawTextStr(hud_badge, MakeRect(x0 + 280.0f, c3.top + 10.0f, x1 - 16.0f, c3.top + 28.0f),
+                  FontRole::SmallBold,
+                  palette::Hex(st.cfg.vitals_hud_enabled ? palette::kGreen : palette::kTextDim),
+                  TextAlign::Trailing);
+
+    draw_row(c3.top + 34.0f, ID_TOGGLE_VITALS_HUD,
+             L"Show Compact Click-Through Vitals Overlay",
+             L"Per-pixel alpha bar showing CPU, GPU temp/watts, RAM, Fan RPM & Profile \u2022 zero focus steal",
+             st.cfg.vitals_hud_enabled, true, true);
+
+    c.DrawTextStr(L"Screen Corner",
+                  MakeRect(x0 + 16.0f, c3.top + 92.0f, x0 + 132.0f, c3.bottom - 14.0f),
+                  FontRole::SmallBold, palette::Hex(palette::kTextMuted));
+    float cx0 = x0 + 138.0f;
+    float cbtn_w = (x1 - 16.0f - cx0 - 24.0f) / 4.0f;
+    for (int i = 0; i < 4; ++i) {
+        int id = ID_HUD_CORNER_BASE + i;
+        float bx = cx0 + i * (cbtn_w + 8.0f);
+        c.DrawButton(id, MakeRect(bx, c3.top + 96.0f, bx + cbtn_w, c3.bottom - 16.0f),
+                     corner_names[i], st.cfg.vitals_hud_corner == static_cast<uint8_t>(i),
+                     st.hovered_id == id, true, false, palette::Hex(palette::kCyan));
     }
 }
 
@@ -2449,10 +3106,11 @@ void RenderFrame(AppState& st, HDC paint_dc) {
     float x0 = 224.0f;
     float x1 = W - 20.0f;
 
-    const wchar_t* titles[6] = {
-        L"Dashboard", L"Performance & Fans", L"Keyboard Lighting", L"Device Specs", L"GPU MUX", L"Settings"
+    const wchar_t* titles[7] = {
+        L"Dashboard", L"Performance & Fans", L"Keyboard Lighting",
+        L"Automation & HUD", L"Device Specs", L"GPU MUX", L"Settings"
     };
-    st.canvas.DrawTextStr(titles[std::clamp(st.active_page, 0, 5)],
+    st.canvas.DrawTextStr(titles[std::clamp(st.active_page, 0, 6)],
                           MakeRect(x0, 14.0f, x0 + 260.0f, 52.0f),
                           FontRole::PageTitle, palette::Hex(palette::kTextPrimary));
 
@@ -2465,8 +3123,9 @@ void RenderFrame(AppState& st, HDC paint_dc) {
     if (st.active_page == 0) RenderPageDashboard(st, x0, x1);
     else if (st.active_page == 1) RenderPagePerformance(st, x0, x1);
     else if (st.active_page == 2) RenderPageLighting(st, x0, x1);
-    else if (st.active_page == 3) RenderPageDevice(st, x0, x1);
-    else if (st.active_page == 4) RenderPageGpuMux(st, x0, x1);
+    else if (st.active_page == 3) RenderPageAutomation(st, x0, x1);
+    else if (st.active_page == 4) RenderPageDevice(st, x0, x1);
+    else if (st.active_page == 5) RenderPageGpuMux(st, x0, x1);
     else RenderPageSettings(st, x0, x1);
 
     st.canvas.DrawTextStr(st.ui.status_msg, MakeRect(x0, H - 26.0f, x1 - 110.0f, H - 6.0f),
@@ -2481,6 +3140,35 @@ void RenderFrame(AppState& st, HDC paint_dc) {
 // ============================================================================
 // Pointer & Slider Input Handling (100% Instant UI Thread)
 // ============================================================================
+
+void UpdateCurvePointFromPos(AppState& st, int idx, float dip_x, float dip_y, bool commit) {
+    if (idx < 0 || idx >= static_cast<int>(kFanCurvePointCount)) return;
+    const UiRect& p = st.curve_plot_rect;
+    float pw = p.right - p.left;
+    float ph = p.bottom - p.top;
+    if (pw < 10.0f || ph < 10.0f) return;
+
+    float tx = std::clamp((dip_x - p.left) / pw, 0.0f, 1.0f);
+    float ty = std::clamp((p.bottom - dip_y) / ph, 0.0f, 1.0f);
+    uint8_t new_t = static_cast<uint8_t>(std::lround(
+        static_cast<float>(kFanCurveMinTempC) +
+        tx * static_cast<float>(kFanCurveMaxTempC - kFanCurveMinTempC)));
+    uint8_t new_p = static_cast<uint8_t>(std::lround(ty * 100.0f));
+
+    FanCurvePoint before = st.cfg.fan_curve_points[static_cast<size_t>(idx)];
+    MoveFanCurvePoint(st.cfg.fan_curve_points, static_cast<size_t>(idx), new_t, new_p);
+    FanCurvePoint after = st.cfg.fan_curve_points[static_cast<size_t>(idx)];
+
+    if (before != after || commit) {
+        RequestRepaint(st);
+        if (commit) {
+            DispatchFanCurvePoints(st, true);
+            SetUiStatusLocal(st, L"Fan curve point " + std::to_wstring(idx + 1) + L": " +
+                                     std::to_wstring(after.temp_c) + L"\u00B0C -> " +
+                                     std::to_wstring(after.fan_pct) + L"%.");
+        }
+    }
+}
 
 void UpdateSliderFromX(AppState& st, int slider_id, float dip_x, bool commit_hw) {
     const HitTarget* h = st.canvas.FindHit(slider_id);
@@ -2497,6 +3185,9 @@ void UpdateSliderFromX(AppState& st, int slider_id, float dip_x, bool commit_hw)
             st.ui.manual_fan_pct = pct;
             RequestRepaint(st);
             if (commit_hw) {
+                st.cfg.fan_curve_enabled = false;
+                st.ui.fan_curve_active = false;
+                PersistConfig(st);
                 HwCmd c{};
                 c.kind = HwCmdKind::SetManualFan;
                 c.value = pct;
@@ -2535,13 +3226,13 @@ void UpdateSliderFromX(AppState& st, int slider_id, float dip_x, bool commit_hw)
     }
 }
 
-void HandleClick(AppState& st, int id, float dip_x) {
+void HandleClick(AppState& st, int id, float dip_x, float dip_y) {
     if (id == ID_NONE) return;
 
     if (id >= ID_NAV_DASHBOARD && id <= ID_NAV_SETTINGS) {
         st.active_page = id - ID_NAV_DASHBOARD;
         st.ui_page.store(st.active_page, std::memory_order_relaxed);
-        if (st.active_page == 5) {
+        if (st.active_page == 6) {
             EnqueueCmd(st, {HwCmdKind::RefreshHubStatus}, true);
         }
         RequestRepaint(st);
@@ -2551,6 +3242,10 @@ void HandleClick(AppState& st, int id, float dip_x) {
         st.active_page = 2;
         st.ui_page.store(2, std::memory_order_relaxed);
         RequestRepaint(st);
+        return;
+    }
+    if (id == ID_BTN_DASH_HUD) {
+        ToggleVitalsHud(st, !st.cfg.vitals_hud_enabled);
         return;
     }
 
@@ -2576,14 +3271,37 @@ void HandleClick(AppState& st, int id, float dip_x) {
         return;
     }
     if (id == ID_FAN_AUTO) {
+        st.cfg.fan_curve_enabled = false;
         st.ui.max_fan_on = false;
         st.ui.manual_fan_active = false;
+        st.ui.fan_curve_active = false;
+        PersistConfig(st);
         RequestRepaint(st);
         EnqueueCmd(st, {HwCmdKind::SetFanAuto});
         return;
     }
     if (id == ID_FAN_MAX) {
+        st.cfg.fan_curve_enabled = false;
+        st.ui.fan_curve_active = false;
+        PersistConfig(st);
         EnqueueCmd(st, {HwCmdKind::ToggleMaxFan});
+        return;
+    }
+    if (id == ID_FAN_CURVE) {
+        DispatchFanCurveEnabled(st, !st.ui.fan_curve_active);
+        return;
+    }
+    if (id >= ID_CURVE_PRESET_BASE && id < ID_CURVE_PRESET_BASE + 3) {
+        auto preset = static_cast<FanCurvePreset>(id - ID_CURVE_PRESET_BASE);
+        st.cfg.fan_curve_points = GetFanCurvePreset(preset);
+        DispatchFanCurvePoints(st, true);
+        SetUiStatusLocal(st, L"Fan curve preset loaded: " + std::wstring(FanCurvePresetName(preset)) + L".");
+        return;
+    }
+    if (id >= ID_CURVE_PT_BASE && id < ID_CURVE_PT_BASE + static_cast<int>(kFanCurvePointCount)) {
+        st.dragging_curve_idx = id - ID_CURVE_PT_BASE;
+        SetCapture(st.hwnd);
+        UpdateCurvePointFromPos(st, st.dragging_curve_idx, dip_x, dip_y, false);
         return;
     }
     if (id == ID_GPUPWR_MIN || id == ID_GPUPWR_MED || id == ID_GPUPWR_MAX) {
@@ -2710,6 +3428,63 @@ void HandleClick(AppState& st, int id, float dip_x) {
         return;
     }
     if (id == ID_BTN_QUIT_APP) { QuitApp(st); return; }
+
+    // Smart Automation & Floating Vitals HUD actions
+    if (id == ID_TOGGLE_AUTO_HZ) {
+        st.cfg.automation.auto_hz_on_battery = !st.cfg.automation.auto_hz_on_battery;
+        DispatchAutomationConfig(st);
+        SetUiStatusLocal(st, st.cfg.automation.auto_hz_on_battery
+                                 ? L"Auto display refresh rate on Battery/AC enabled."
+                                 : L"Auto display refresh rate disabled.");
+        return;
+    }
+    if (id == ID_TOGGLE_AUTO_ECO) {
+        st.cfg.automation.auto_eco_on_battery = !st.cfg.automation.auto_eco_on_battery;
+        DispatchAutomationConfig(st);
+        SetUiStatusLocal(st, st.cfg.automation.auto_eco_on_battery
+                                 ? L"Auto-Eco on Battery enabled."
+                                 : L"Auto-Eco on Battery disabled.");
+        return;
+    }
+    if (id == ID_TOGGLE_GAME_BOOST) {
+        st.cfg.automation.game_boost_enabled = !st.cfg.automation.game_boost_enabled;
+        DispatchAutomationConfig(st);
+        SetUiStatusLocal(st, st.cfg.automation.game_boost_enabled
+                                 ? L"Game Auto-Boost enabled (4s zero-hook scan on AC)."
+                                 : L"Game Auto-Boost disabled.");
+        return;
+    }
+    if (id == ID_BOOST_PERF || id == ID_BOOST_UNLEASHED) {
+        st.cfg.automation.game_boost_profile =
+            (id == ID_BOOST_UNLEASHED) ? ThermalProfile::Unleashed : ThermalProfile::Performance;
+        DispatchAutomationConfig(st);
+        SetUiStatusLocal(st, L"Game Auto-Boost target: " +
+                                 std::wstring(ThermalProfileName(st.cfg.automation.game_boost_profile)) + L".");
+        return;
+    }
+    if (id == ID_BTN_ADD_GAME_EXE) {
+        PickAndAddGameExe(st);
+        return;
+    }
+    if (id == ID_BTN_RESET_GAME_EXES) {
+        AutomationConfig def_cfg{};
+        st.cfg.automation.game_boost_exes = def_cfg.game_boost_exes;
+        DispatchAutomationConfig(st);
+        SetUiStatusLocal(st, L"Game Auto-Boost watch list reset to defaults.");
+        return;
+    }
+    if (id == ID_TOGGLE_VITALS_HUD) {
+        ToggleVitalsHud(st, !st.cfg.vitals_hud_enabled);
+        return;
+    }
+    if (id >= ID_HUD_CORNER_BASE && id < ID_HUD_CORNER_BASE + 4) {
+        st.cfg.vitals_hud_corner = static_cast<uint8_t>(id - ID_HUD_CORNER_BASE);
+        PersistConfig(st);
+        if (st.cfg.vitals_hud_enabled) UpdateVitalsHud(st);
+        RequestRepaint(st);
+        SetUiStatusLocal(st, L"Floating Vitals HUD position updated.");
+        return;
+    }
 }
 
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2808,7 +3583,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 float dx = static_cast<float>(GET_X_LPARAM(lp)) * 96.0f / static_cast<float>(st->dpi);
                 float dy = static_cast<float>(GET_Y_LPARAM(lp)) * 96.0f / static_cast<float>(st->dpi);
 
-                if (st->dragging_slider_id != ID_NONE) {
+                if (st->dragging_curve_idx >= 0) {
+                    UpdateCurvePointFromPos(*st, st->dragging_curve_idx, dx, dy, false);
+                } else if (st->dragging_slider_id != ID_NONE) {
                     UpdateSliderFromX(*st, st->dragging_slider_id, dx, false);
                 } else {
                     int hit = st->canvas.HitTest(dx, dy);
@@ -2834,7 +3611,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_SETCURSOR: {
             if (st && LOWORD(lp) == HTCLIENT) {
-                bool interactive = (st->hovered_id != ID_NONE || st->dragging_slider_id != ID_NONE);
+                bool interactive = (st->hovered_id != ID_NONE ||
+                                    st->dragging_slider_id != ID_NONE ||
+                                    st->dragging_curve_idx >= 0);
                 SetCursor(LoadCursorW(nullptr, interactive ? IDC_HAND : IDC_ARROW));
                 return TRUE;
             }
@@ -2846,13 +3625,20 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 float dx = static_cast<float>(GET_X_LPARAM(lp)) * 96.0f / static_cast<float>(st->dpi);
                 float dy = static_cast<float>(GET_Y_LPARAM(lp)) * 96.0f / static_cast<float>(st->dpi);
                 int hit = st->canvas.HitTest(dx, dy);
-                HandleClick(*st, hit, dx);
+                HandleClick(*st, hit, dx, dy);
             }
             return 0;
         }
 
         case WM_LBUTTONUP: {
-            if (st && st->dragging_slider_id != ID_NONE) {
+            if (st && st->dragging_curve_idx >= 0) {
+                float dx = static_cast<float>(GET_X_LPARAM(lp)) * 96.0f / static_cast<float>(st->dpi);
+                float dy = static_cast<float>(GET_Y_LPARAM(lp)) * 96.0f / static_cast<float>(st->dpi);
+                int cidx = st->dragging_curve_idx;
+                st->dragging_curve_idx = -1;
+                ReleaseCapture();
+                UpdateCurvePointFromPos(*st, cidx, dx, dy, true);
+            } else if (st && st->dragging_slider_id != ID_NONE) {
                 float dx = static_cast<float>(GET_X_LPARAM(lp)) * 96.0f / static_cast<float>(st->dpi);
                 int sid = st->dragging_slider_id;
                 st->dragging_slider_id = ID_NONE;
@@ -2863,11 +3649,19 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_CAPTURECHANGED: {
-            if (st && st->dragging_slider_id != ID_NONE) {
+            if (st && (st->dragging_slider_id != ID_NONE || st->dragging_curve_idx >= 0)) {
                 st->dragging_slider_id = ID_NONE;
+                st->dragging_curve_idx = -1;
                 RequestRepaint(*st);
             }
             return 0;
+        }
+
+        case WM_POWERBROADCAST: {
+            if (st && wp == PBT_APMPOWERSTATUSCHANGE) {
+                EnqueueCmd(*st, {HwCmdKind::PowerSourceChanged}, true);
+            }
+            return TRUE;
         }
 
         case WM_TIMER: {
@@ -2886,6 +3680,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         st->displayed_colors = st->ui.zone_colors;
                     }
                 }
+                if (st->ui.bios_ready && st->ui.effective_profile != ThermalProfile::Unknown) {
+                    st->cfg.thermal_profile = st->ui.effective_profile;
+                }
                 // Preserve live slider thumb position if user is actively dragging it
                 if (st->dragging_slider_id == ID_SLIDER_FAN) st->ui.manual_fan_pct = saved_fan_pct;
                 if (st->dragging_slider_id == ID_SLIDER_BRIGHT) st->ui.backlight.brightness = saved_bright;
@@ -2894,6 +3691,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     st->gpu_selection_initialized = true;
                 }
                 UpdateTrayTooltip(*st);
+                if (st->cfg.vitals_hud_enabled) UpdateVitalsHud(*st);
                 RequestRepaint(*st);
             }
             return 0;
@@ -2981,6 +3779,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_APP_TOGGLE_HUD: {
+            if (st) ToggleVitalsHud(*st, !st->cfg.vitals_hud_enabled);
+            return 0;
+        }
+
         case WM_CLOSE: {
             if (st && st->cfg.close_to_tray && !st->really_quitting) {
                 HideToTray(*st);
@@ -3005,9 +3808,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY: {
             if (st) {
                 CloseOsd(*st);
+                HideHud(*st);
                 if (st->osd_hwnd) {
                     DestroyWindow(st->osd_hwnd);
                     st->osd_hwnd = nullptr;
+                }
+                if (st->hud_hwnd) {
+                    DestroyWindow(st->hud_hwnd);
+                    st->hud_hwnd = nullptr;
                 }
                 UnregisterTrayIcon(*st);
                 st->canvas.DiscardTarget();
@@ -3086,6 +3894,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     owc.lpszClassName = kOsdWindowClass;
     RegisterClassExW(&owc);
 
+    WNDCLASSEXW hwc{};
+    hwc.cbSize = sizeof(hwc);
+    hwc.lpfnWndProc = HudWndProc;
+    hwc.hInstance = hinst;
+    hwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    hwc.lpszClassName = kHudWindowClass;
+    RegisterClassExW(&hwc);
+
     UINT sys_dpi = GetDpiForSystem();
     RECT wr{0, 0, MulDiv(960, static_cast<int>(sys_dpi), 96), MulDiv(616, static_cast<int>(sys_dpi), 96)};
     DWORD style = WS_OVERLAPPEDWINDOW;
@@ -3101,6 +3917,11 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
         if (state->app_icon) DestroyIcon(state->app_icon);
         if (state->instance_mutex) CloseHandle(state->instance_mutex);
         return 1;
+    }
+
+    state->hud_enabled.store(state->cfg.vitals_hud_enabled, std::memory_order_relaxed);
+    if (state->cfg.vitals_hud_enabled) {
+        UpdateVitalsHud(*state);
     }
 
     bool hide_on_start = start_tray || state->cfg.start_minimized;

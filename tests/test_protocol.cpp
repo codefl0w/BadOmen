@@ -1,3 +1,5 @@
+#include "../src/automation.h"
+#include "../src/fan_curve.h"
 #include "../src/omen_hw.h"
 #include "../src/rgb_anim.h"
 #include "../src/telemetry.h"
@@ -194,6 +196,110 @@ int main() {
     FourZoneColors sc0 = EvaluateRgbAnimation(acfg, 0.0);
     assert(sc0.zones[2].r > sc0.zones[0].r);
 
-    std::cout << "All BadOmen generic OMEN/Victus protocol & animation tests passed.\n";
+    // 11. Custom Fan Curve Engine tests
+    FanCurvePoints bal = GetFanCurvePreset(FanCurvePreset::Balanced);
+    assert(DetectFanCurvePreset(bal) == FanCurvePreset::Balanced);
+    assert(DetectFanCurvePreset(GetFanCurvePreset(FanCurvePreset::Quiet)) == FanCurvePreset::Quiet);
+    assert(DetectFanCurvePreset(GetFanCurvePreset(FanCurvePreset::Aggressive)) == FanCurvePreset::Aggressive);
+
+    // Linear interpolation & endpoint clamping on Balanced (40:20, 55:35, 68:55, 78:80, 88:100)
+    assert(EvaluateFanCurveRaw(bal, 30) == 20);
+    assert(EvaluateFanCurveRaw(bal, 40) == 20);
+    assert(EvaluateFanCurveRaw(bal, 47) == 27);  // 20 + 7/15*15 = 27
+    assert(EvaluateFanCurveRaw(bal, 78) == 80);
+    assert(EvaluateFanCurveRaw(bal, 88) == 100);
+
+    // Hard thermal safety floors even on an all-zero curve
+    FanCurvePoints zero_curve{{{40, 0}, {50, 0}, {60, 0}, {70, 0}, {80, 0}}};
+    assert(EvaluateFanCurveRaw(zero_curve, 75) == 0);
+    assert(EvaluateFanCurveRaw(zero_curve, 86) == kFanCurveHighSafetyMinPct);
+    assert(EvaluateFanCurveRaw(zero_curve, 92) == 100);
+
+    // Point movement enforces neighbor temp gap & monotonic fan %
+    FanCurvePoints edited = bal;
+    MoveFanCurvePoint(edited, 2, 10, 90);  // tries temp=10 (< pt1+4), pct=90 (> pt3=80)
+    assert(edited[2].temp_c == edited[1].temp_c + kFanCurveMinTempGapC);
+    assert(edited[2].fan_pct == 90);
+    assert(edited[3].fan_pct == 90);  // pushed monotonically
+    assert(DetectFanCurvePreset(edited) == FanCurvePreset::Custom);
+
+    // Serialize/parse round-trip
+    std::wstring curve_s = FormatFanCurve(edited);
+    FanCurvePoints reparsed{};
+    assert(ParseFanCurve(curve_s, reparsed));
+    assert(reparsed == edited);
+    assert(!ParseFanCurve(L"bad:format", reparsed));
+
+    // Hysteresis & damped ramp-down controller
+    FanCurveController fc_ctrl;
+    assert(fc_ctrl.Update(bal, 78) == 80);
+    assert(fc_ctrl.Update(bal, 77) == 80);  // 1 C drop stays inside 2 C deadband
+    uint8_t step1 = fc_ctrl.Update(bal, 60);  // big cool-down damped by <= 8% per tick
+    assert(step1 == 72);
+    assert(fc_ctrl.Update(bal, 92) == 100);  // immediate emergency jump
+
+    // 12. Smart Automation Engine tests (Auto-Hz, Auto-Eco on Battery, Game Auto-Boost)
+    std::wstring csv = L"cs2.exe, EldenRing.exe";
+    assert(AddExeToWatchList(csv, L"C:\\Games\\Cyberpunk2077.exe"));
+    assert(!AddExeToWatchList(csv, L"CS2.EXE"));  // case-insensitive dedup
+    auto parsed_exes = ParseExeWatchList(csv);
+    assert(parsed_exes.size() == 3 && parsed_exes[0] == L"cs2.exe" && parsed_exes[2] == L"cyberpunk2077.exe");
+
+    std::vector<uint32_t> hz_modes = {48, 60, 120, 240};
+    assert(ResolveBatteryRefreshHz(hz_modes, 0) == 60);  // lowest >= 60 Hz
+    assert(ResolveBatteryRefreshHz(hz_modes, 48) == 48);
+    assert(ResolveAcRefreshHz(hz_modes, 0, 120) == 120);
+    assert(ResolveAcRefreshHz(hz_modes, 0, 0) == 240);
+
+    AutomationConfig autocfg{};
+    autocfg.auto_hz_on_battery = true;
+    autocfg.auto_eco_on_battery = true;
+    autocfg.game_boost_enabled = true;
+    autocfg.game_boost_profile = ThermalProfile::Unleashed;
+
+    AutomationEngine auto_eng;
+    AutomationInputs a_in{};
+    a_in.on_ac_power = true;
+    a_in.current_hz = 240;
+    a_in.supported_hz = hz_modes;
+    a_in.current_profile = ThermalProfile::Balanced;
+    a_in.bios_ready = true;
+
+    // Initial tick on AC: no spurious changes
+    auto a0 = auto_eng.Evaluate(autocfg, a_in);
+    assert(!a0.change_hz && !a0.change_profile);
+
+    // Game launches on AC -> boosts Balanced -> Unleashed
+    a_in.running_game_exe = L"cs2.exe";
+    auto a1 = auto_eng.Evaluate(autocfg, a_in);
+    assert(a1.change_profile && a1.target_profile == ThermalProfile::Unleashed);
+    assert(auto_eng.IsGameBoostActive());
+    a_in.current_profile = ThermalProfile::Unleashed;
+
+    // Unplug AC while game running -> cancels boost, switches to Eco + 60 Hz
+    a_in.on_ac_power = false;
+    auto a2 = auto_eng.Evaluate(autocfg, a_in);
+    assert(a2.change_hz && a2.target_hz == 60);
+    assert(a2.change_profile && a2.target_profile == ThermalProfile::Eco);
+    assert(auto_eng.IsBatteryEcoActive() && !auto_eng.IsGameBoostActive());
+    a_in.current_hz = 60;
+    a_in.current_profile = ThermalProfile::Eco;
+
+    // Plug back into AC while game still running -> restores 240 Hz + resumes Unleashed boost
+    a_in.on_ac_power = true;
+    auto a3 = auto_eng.Evaluate(autocfg, a_in);
+    assert(a3.change_hz && a3.target_hz == 240);
+    assert(a3.change_profile && a3.target_profile == ThermalProfile::Unleashed);
+    assert(auto_eng.IsGameBoostActive());
+    a_in.current_hz = 240;
+    a_in.current_profile = ThermalProfile::Unleashed;
+
+    // Game exits on AC -> restores pre-boost Balanced profile
+    a_in.running_game_exe.clear();
+    auto a4 = auto_eng.Evaluate(autocfg, a_in);
+    assert(a4.change_profile && a4.target_profile == ThermalProfile::Balanced);
+    assert(!auto_eng.IsGameBoostActive());
+
+    std::cout << "All BadOmen generic OMEN/Victus protocol, animation, fan curve & automation tests passed.\n";
     return 0;
 }

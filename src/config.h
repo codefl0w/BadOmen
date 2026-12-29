@@ -1,5 +1,7 @@
 #pragma once
 
+#include "automation.h"
+#include "fan_curve.h"
 #include "omen_hw.h"
 #include "rgb_anim.h"
 
@@ -25,6 +27,17 @@ struct AppConfig {
     bool close_to_tray = true;
     bool start_minimized = false;
     bool translucent_ui = true;
+
+    // Custom fan curve
+    bool fan_curve_enabled = false;
+    FanCurvePoints fan_curve_points = GetFanCurvePreset(FanCurvePreset::Balanced);
+
+    // Battery / AC & Game automation
+    AutomationConfig automation{};
+
+    // Floating always-on-top Vitals HUD (corner: 0=TopLeft, 1=TopRight, 2=BottomLeft, 3=BottomRight)
+    bool vitals_hud_enabled = false;
+    uint8_t vitals_hud_corner = 1;
 };
 
 // Returns %APPDATA%\BadOmen\config.ini (creates directory if needed).
