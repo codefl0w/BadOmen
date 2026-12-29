@@ -1,4 +1,4 @@
-# BadOmen
+# BadOmen (Slop README, will fix later don't judge me all that much just yet)
 
 Lightweight, generic native C++20 replacement for HP OMEN Gaming Hub for **HP OMEN** and **HP Victus** laptops.  
 No WebView2, no Electron, no .NET runtime, no telemetry, and no custom kernel drivers.

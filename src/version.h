@@ -17,10 +17,11 @@ inline constexpr const wchar_t* kDonateUrl = L"https://buymeacoffee.com/fl0w";
 inline constexpr int kEasterEggClicksRequired = 5;
 inline constexpr const wchar_t* kEasterEggTitle = L"I miss you";
 inline constexpr const wchar_t* kEasterEggMessage =
-    L"I must apologize for everything, even for those I cannot control\n\n"
+    L"I must apologize for everything, even for those I cannot control\n"
     L"If one day, a speck of our memories bring joy once more,\n"
-    L"You know where to find me\n\n"
-    L"For you'll be forever my honey";
+    L"You know where to find me\n"
+    L"For you'll always be\n"
+    L"my honey";
 
 // Parses C++ __DATE__ ("Mmm DD YYYY", e.g. "Dec 29 2026") into "1108YYMMDD" ("1108261229").
 inline std::wstring BuildIdFromDate(const char* date_str) {
