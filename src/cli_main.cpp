@@ -2,6 +2,7 @@
 #include "hid_lighting.h"
 #include "hub_control.h"
 #include "monitor_ddc.h"
+#include "nvapi_ctrl.h"
 #include "omen_hw.h"
 #include "rgb_anim.h"
 #include "telemetry.h"
@@ -51,10 +52,13 @@ void PrintUsage() {
         << L"  badomen fan auto [profile]                    Return fans to BIOS automatic control\n"
         << L"  badomen fan max <on|off>                      Toggle Max Fan mode\n"
         << L"  badomen fan set <0-100> [--keepalive]         Set fan speed % via BIOS fan table\n"
-        << L"  badomen fan rpm <f1> [f2] [f3]                Set explicit fan RPMs (e.g. 3200 3000)\n\n"
+        << L"  badomen fan rpm <f1> [f2] [f3]                Set explicit fan RPMs (e.g. 3200 3000)\n"
+        << L"  badomen fan dt get | set <p0|skip> [p1..p6]   Desktop 7-slot per-fan duty (0x20008/0x32)\n\n"
         << L"  badomen gpu get                               Read current & supported BIOS GPU MUX modes\n"
         << L"  badomen gpu set <mode> [--force] [--no-reboot-flag]\n"
         << L"                                                Modes: hybrid | discrete | uma | optimus\n"
+        << L"  badomen gpu fps get | set <0|20-1000>         NVIDIA global Max Frame Rate via NVAPI DRS\n"
+        << L"  badomen gpu oc get | set <core> <mem> | reset NVIDIA P0 Core/Mem clock offset MHz (admin)\n"
         << L"  badomen gpupower get                          Read GPU cTGP, Dynamic Boost (PPAB), D-state\n"
         << L"  badomen gpupower set <min|med|max>            Apply GPU power preset\n"
         << L"  badomen gpupower set <ctgp:0|1> <ppab:0|1> <dstate:1-5>\n\n"
@@ -76,6 +80,8 @@ void PrintUsage() {
         << L"  badomen monitor preset <idx> <srgb|warm|neutral|cool|user>\n"
         << L"  badomen powerlimit set <pl1> <pl2> [pl4] [icc] Set BIOS CPU PL1/PL2/PL4 (W) & IccMax (A) (admin)\n"
         << L"  badomen powerlimit reset                      Reload stock BIOS power limits (admin)\n"
+        << L"  badomen llc get | set <level|default>         BIOS CPU Load-Line Calibration (0x36/0x37) (admin)\n"
+        << L"  badomen xmp                                   BIOS Memory XMP certification & speeds (0x18) (admin)\n"
         << L"  badomen cleancreek [status|start|stop] [--profile <mode>]  CleanCreek reverse-fan dust cleaning (admin)\n"
         << L"  badomen power get | set <efficiency|balanced|performance>  Windows Power Mode (no admin)\n"
         << L"  badomen hub status | disable | enable         Inspect or cleanly disable/restore official OMEN Hub\n"
@@ -185,6 +191,9 @@ void PrintTelemetryBlock(const SystemTelemetry& tel) {
         if (tel.nv.vram_total_mb > 0) {
             std::wcout << L"    VRAM     : " << tel.nv.vram_used_mb << L" / " << tel.nv.vram_total_mb << L" MB\n";
         }
+    } else if (tel.nv.sleeping) {
+        std::wcout << L"  NVIDIA GPU : " << (tel.nv.name.empty() ? L"NVIDIA dGPU" : tel.nv.name)
+                   << L" (Sleeping D3 - not woken)\n";
     }
 }
 
@@ -258,7 +267,11 @@ void PrintBiosSensorsAndPower(OmenHardware& hw) {
     PowerDiagnostics p = hw.GetPowerDiagnostics();
     if (p.has_adapter || p.has_usbc || p.has_power_data || p.has_protection || p.has_throttling) {
         std::wcout << L"BIOS Power Diagnostics:\n";
-        if (p.has_adapter)    std::wcout << L"  AC Adapter : " << p.adapter_watts << L" W\n";
+        if (p.has_adapter) {
+            std::wcout << L"  AC Adapter : " << p.adapter_watts << L" W ("
+                       << SmartAdapterStatusName(p.adapter_status) << L")"
+                       << (p.low_wattage_adapter ? L" [LOW WATTAGE]" : L"") << L"\n";
+        }
         if (p.has_usbc)       std::wcout << L"  USB-C      : " << UsbTypeCScenarioName(p.usbc_scenario) << L"\n";
         if (p.has_power_data) std::wcout << L"  PL4 / TDP  : " << static_cast<int>(p.pl4_watts)
                                          << L" W / Concurrent TDP " << static_cast<int>(p.concurrent_tdp) << L" W\n";
@@ -307,9 +320,10 @@ int CmdInfoOrStatus(bool require_bios) {
 
     OmenHardware hw(bios);
     OmenCapabilities caps{};
-    hw.ProbeCapabilities(caps, sys.baseboard_product);
+    hw.ProbeCapabilities(caps, sys.baseboard_product, sys.is_desktop);
 
     std::wcout << L"\nBIOS WMI (" << bios.InstancePath() << L"):\n";
+    std::wcout << L"  Chassis    : " << (caps.is_desktop ? L"Desktop" : L"Laptop") << L"\n";
     std::wcout << L"  Thermal Ver: " << ThermalPolicyVersionName(caps.design.thermal_policy_version) << L"\n";
     if (caps.design.shipping_adapter_watts > 0) {
         std::wcout << L"  Design PSU : " << caps.design.shipping_adapter_watts << L" W\n";
@@ -384,9 +398,11 @@ int CmdProbe() {
 
     OmenHardware hw(bios);
     OmenCapabilities caps{};
-    hw.ProbeCapabilities(caps, sys.baseboard_product);
+    hw.ProbeCapabilities(caps, sys.baseboard_product, sys.is_desktop);
 
     std::wcout << L"\n=== HP BIOS WMI Capability Probe (" << bios.InstancePath() << L") ===\n";
+    std::wcout << L"Chassis      : " << (caps.is_desktop ? L"Desktop" : L"Laptop")
+               << (caps.desktop_sw_fan_supported ? L" (Desktop 0x32 SW Fan)" : L"") << L"\n";
     std::wcout << L"SystemDesignData (0x20008/0x28): " << (caps.design.valid ? L"OK" : L"Unsupported") << L"\n";
     if (caps.design.valid) {
         std::wcout << L"  Raw[0..15] : ";
@@ -399,6 +415,16 @@ int CmdProbe() {
         std::wcout << L"  SW Fan     : " << (caps.design.sw_fan_control_supported ? L"Yes" : L"No") << L"\n";
         std::wcout << L"  Extreme    : " << (caps.design.extreme_mode_supported ? L"Yes" : L"No")
                    << L" (Unlocked: " << (caps.design.extreme_mode_unlocked ? L"Yes" : L"No") << L")\n";
+        if (caps.design.default_concurrent_tdp > 0) {
+            std::wcout << L"  Base TPP   : " << static_cast<int>(caps.design.default_concurrent_tdp) << L" W\n";
+        }
+        if (caps.design.load_line_levels > 0) {
+            std::wcout << L"  Load-Line  : " << static_cast<int>(caps.design.load_line_levels)
+                       << L" levels (default " << static_cast<int>(caps.design.default_load_line) << L")\n";
+        }
+        if (caps.design.bios_defined_oc_supported) {
+            std::wcout << L"  BIOS OC    : Supported (AMD PBO / BIOS OC flag)\n";
+        }
     }
 
     std::wcout << L"GPU Switcher : " << (caps.gpu_switcher_supported ? FormatGpuSupportMask(caps.gpu_support_mask) : L"Unsupported")
@@ -419,7 +445,22 @@ int CmdProbe() {
     }
     std::wcout << L"Keyboard     : " << KeyboardLightingTypeName(caps.kb_type)
                << L" (WMI zones=" << static_cast<int>(caps.wmi_rgb_zone_count)
-               << L", Backlight=" << (caps.wmi_backlight_supported ? L"Yes" : L"No") << L")\n\n";
+               << L", Backlight=" << (caps.wmi_backlight_supported ? L"Yes" : L"No") << L")\n";
+    if (caps.load_line_supported) {
+        std::wcout << L"Load-Line    : Level " << static_cast<int>(caps.current_load_line)
+                   << L" / " << static_cast<int>(caps.design.load_line_levels)
+                   << L" (default " << static_cast<int>(caps.design.default_load_line) << L")\n";
+    }
+    if (caps.memory_xmp.valid) {
+        std::wcout << L"Memory XMP   : mode=" << static_cast<int>(caps.memory_xmp.mode_index)
+                   << L", HP Certified=" << (caps.memory_xmp.hp_certified ? L"Yes" : L"No");
+        if (!caps.memory_xmp.speeds_mhz.empty()) {
+            std::wcout << L", Speeds:";
+            for (uint16_t s : caps.memory_xmp.speeds_mhz) std::wcout << L" " << s << L"MHz";
+        }
+        std::wcout << L"\n";
+    }
+    std::wcout << L"\n";
 
     PrintBiosSensorsAndPower(hw);
     return 0;
@@ -506,6 +547,16 @@ int CmdPerf(const std::vector<std::wstring>& args) {
             std::wcerr << L"Error setting thermal profile: " << err << L"\n";
             return 1;
         }
+        std::wstring perr;
+        GpuPowerState gp = GpuPowerForProfile(profile);
+        hw.SetGpuPower(gp, perr);
+        ProfilePowerTarget pt = ProfilePowerDefaults(
+            profile, design.shipping_adapter_watts, design.two_byte_power_limit_supported,
+            design.default_concurrent_tdp);
+        hw.SetCpuPowerLimits(pt.pl1_watts, pt.pl2_watts, design.two_byte_power_limit_supported,
+                             perr, IsIntelCpuName(sys.cpu_name));
+        if (pt.concurrent_tdp > 0) hw.SetConcurrentTdp(pt.concurrent_tdp, perr);
+
         AppConfig cfg{};
         LoadAppConfig(cfg);
         cfg.thermal_profile = profile;
@@ -513,7 +564,9 @@ int CmdPerf(const std::vector<std::wstring>& args) {
         uint8_t sent = EncodeThermalPolicyByte(profile, ver);
         std::wcout << L"Thermal profile set to " << ThermalProfileName(profile)
                    << L" (" << ThermalPolicyVersionName(ver) << L", code 0x"
-                   << std::hex << std::uppercase << static_cast<int>(sent) << std::dec << L").\n";
+                   << std::hex << std::uppercase << static_cast<int>(sent) << std::dec
+                   << L", PL1=" << pt.pl1_watts << L"W/PL2=" << pt.pl2_watts << L"W"
+                   << L", cTGP=" << (gp.ctgp ? 1 : 0) << L"/PPAB=" << (gp.ppab ? 1 : 0) << L").\n";
 
         if (win_sync) {
             WinPowerOverlay ov = WinPowerOverlay::Balanced;
@@ -625,8 +678,15 @@ int CmdFan(const std::vector<std::wstring>& args) {
             std::wcerr << L"Error reading BIOS fan table: " << err << L"\n";
             return 1;
         }
+        AppConfig cfg{};
+        LoadAppConfig(cfg);
+        SystemDesignData design{};
+        hw.GetSystemDesignData(design, sys.baseboard_product, err);
+        ThermalPolicyVersion ver = design.valid ? design.thermal_policy_version : ThermalPolicyVersion::V0;
+        hw.EnterSoftwareFanControl(cfg.thermal_profile, ver, err);
+
         std::vector<uint8_t> lvls = FanLevelsForPercent(table, static_cast<uint8_t>(pct));
-        if (!hw.SetFanPercent(static_cast<uint8_t>(pct), table, err)) {
+        if (!hw.SetFanLevels(lvls, err)) {
             std::wcerr << L"Error setting fan speed: " << err << L"\n";
             return 1;
         }
@@ -661,7 +721,12 @@ int CmdFan(const std::vector<std::wstring>& args) {
             lvls.push_back(static_cast<uint8_t>(std::min<uint32_t>(rpm / 100u, 100u)));
         }
         if (lvls.size() == 1) lvls.push_back(lvls[0]);
-        hw.SetMaxFan(false, err);
+        AppConfig cfg{};
+        LoadAppConfig(cfg);
+        SystemDesignData design{};
+        hw.GetSystemDesignData(design, sys.baseboard_product, err);
+        ThermalPolicyVersion ver = design.valid ? design.thermal_policy_version : ThermalPolicyVersion::V0;
+        hw.EnterSoftwareFanControl(cfg.thermal_profile, ver, err);
         if (!hw.SetFanLevels(lvls, err)) {
             std::wcerr << L"Error setting fan RPMs: " << err << L"\n";
             return 1;
@@ -672,17 +737,171 @@ int CmdFan(const std::vector<std::wstring>& args) {
         return 0;
     }
 
+    if (sub == L"dt" || sub == L"desktop") {
+        if (args.size() < 3) {
+            std::wcerr << L"Usage: badomen fan dt get | set <p0|skip> [p1..p6]\n";
+            return 2;
+        }
+        std::wstring dsub = ToLower(args[2]);
+        if (dsub == L"get") {
+            std::vector<FanRole> roles;
+            bool cc = false;
+            hw.GetFanRoles(roles, cc, err);
+            std::vector<uint8_t> lvls;
+            if (!hw.GetDesktopFanLevels(lvls, err)) {
+                std::wcerr << L"Error reading desktop fan levels: " << err << L"\n";
+                return 1;
+            }
+            std::wcout << L"Desktop Fan Slots (" << lvls.size() << L"):\n";
+            for (size_t i = 0; i < lvls.size(); ++i) {
+                const wchar_t* rname = (i < roles.size()) ? FanRoleName(roles[i]) : L"Unknown";
+                std::wcout << L"  Slot " << i << L" (" << rname << L") : " << static_cast<int>(lvls[i]) << L"\n";
+            }
+            return 0;
+        }
+        if (dsub == L"set") {
+            if (args.size() < 4) {
+                std::wcerr << L"Usage: badomen fan dt set <0-100|skip> [slot1..slot6]\n";
+                return 2;
+            }
+            std::vector<uint8_t> lvls(7, 0xFFu);
+            for (size_t i = 3; i < args.size() && (i - 3) < 7; ++i) {
+                std::wstring tok = ToLower(args[i]);
+                if (tok == L"skip" || tok == L"-" || tok == L"x") {
+                    lvls[i - 3] = 0xFFu;
+                } else {
+                    uint32_t pct = 0;
+                    if (!ParseUIntRange(tok, 0, 100, pct)) {
+                        std::wcerr << L"Invalid slot duty '" << args[i] << L"' (use 0-100 or skip).\n";
+                        return 2;
+                    }
+                    lvls[i - 3] = static_cast<uint8_t>(pct);
+                }
+            }
+            if (!hw.SetDesktopFanLevels(lvls, err)) {
+                std::wcerr << L"Error setting desktop fan duties: " << err << L"\n";
+                return 1;
+            }
+            std::wcout << L"Desktop fan duties sent (0x20008/0x32):";
+            for (size_t i = 0; i < 7; ++i) {
+                if (lvls[i] == 0xFFu) std::wcout << L" [skip]";
+                else std::wcout << L" " << static_cast<int>(lvls[i]) << L"%";
+            }
+            std::wcout << L"\n";
+            return 0;
+        }
+        std::wcerr << L"Usage: badomen fan dt get | set <0-100|skip> [slot1..slot6]\n";
+        return 2;
+    }
+
     std::wcerr << L"Unknown fan subcommand '" << args[1] << L"'.\n";
     return 2;
 }
 
 int CmdGpu(const std::vector<std::wstring>& args) {
     if (args.size() < 2) {
-        std::wcerr << L"Usage: badomen gpu <get|set>\n";
+        std::wcerr << L"Usage: badomen gpu <get|set|fps|oc>\n";
         return 2;
     }
 
     std::wstring sub = ToLower(args[1]);
+    if (sub == L"fps") {
+        if (args.size() < 3) {
+            std::wcerr << L"Usage: badomen gpu fps get | set <0|20-1000>\n";
+            return 2;
+        }
+        NvApiController nv;
+        std::wstring err;
+        std::wstring fsub = ToLower(args[2]);
+        if (fsub == L"get") {
+            uint32_t fps = 0;
+            if (!nv.GetMaxFrameRate(fps, err)) {
+                std::wcerr << L"Error reading NVIDIA Max Frame Rate: " << err << L"\n";
+                return 1;
+            }
+            std::wcout << L"NVIDIA Global Max Frame Rate : "
+                       << (fps == 0 ? L"Off (0)" : (std::to_wstring(fps) + L" FPS")) << L"\n";
+            return 0;
+        }
+        if (fsub == L"set") {
+            uint32_t fps = 0;
+            if (args.size() < 4 || !ParseUIntRange(args[3], 0, 1000, fps) || !IsValidMaxFrameRate(fps)) {
+                std::wcerr << L"Usage: badomen gpu fps set <0|20-1000>\n";
+                return 2;
+            }
+            if (!nv.SetMaxFrameRate(fps, err)) {
+                std::wcerr << L"Error setting NVIDIA Max Frame Rate: " << err << L"\n";
+                return 1;
+            }
+            std::wcout << L"NVIDIA Global Max Frame Rate set to: "
+                       << (fps == 0 ? L"Off (0)" : (std::to_wstring(fps) + L" FPS")) << L"\n";
+            return 0;
+        }
+        std::wcerr << L"Usage: badomen gpu fps get | set <0|20-1000>\n";
+        return 2;
+    }
+
+    if (sub == L"oc") {
+        if (args.size() < 3) {
+            std::wcerr << L"Usage: badomen gpu oc get | set <core_mhz> <mem_mhz> | reset\n";
+            return 2;
+        }
+        NvApiController nv;
+        std::wstring err;
+        std::wstring osub = ToLower(args[2]);
+        if (osub == L"get") {
+            NvGpuClockInfo ci{};
+            if (!nv.GetClockOffsets(ci, err)) {
+                std::wcerr << L"Error reading NVIDIA GPU clock offsets: " << err << L"\n";
+                return 1;
+            }
+            std::wcout << L"NVIDIA GPU P0 Clock Offsets (Editable: " << (ci.editable ? L"Yes" : L"No") << L"):\n";
+            std::wcout << L"  Core Offset   : " << (ci.core_offset_mhz >= 0 ? L"+" : L"")
+                       << ci.core_offset_mhz << L" MHz (range " << ci.core_min_mhz << L".." << ci.core_max_mhz << L")\n";
+            std::wcout << L"  Memory Offset : " << (ci.mem_offset_mhz >= 0 ? L"+" : L"")
+                       << ci.mem_offset_mhz << L" MHz (range " << ci.mem_min_mhz << L".." << ci.mem_max_mhz << L")\n";
+            return 0;
+        }
+        if (osub == L"reset") {
+            if (!nv.SetClockOffsets(0, 0, err)) {
+                std::wcerr << L"Error resetting GPU clock offsets: " << err << L"\n";
+                return 1;
+            }
+            std::wcout << L"NVIDIA GPU P0 clock offsets reset to +0 / +0 MHz.\n";
+            return 0;
+        }
+        if (osub == L"set") {
+            if (args.size() < 5) {
+                std::wcerr << L"Usage: badomen gpu oc set <core_mhz> <mem_mhz>\n";
+                return 2;
+            }
+            wchar_t* e1 = nullptr;
+            wchar_t* e2 = nullptr;
+            long core = wcstol(args[3].c_str(), &e1, 10);
+            long mem = wcstol(args[4].c_str(), &e2, 10);
+            if (!e1 || *e1 != L'\0' || !e2 || *e2 != L'\0') {
+                std::wcerr << L"Core and Memory offsets must be signed integers in MHz.\n";
+                return 2;
+            }
+            if (!nv.SetClockOffsets(static_cast<int>(core), static_cast<int>(mem), err)) {
+                std::wcerr << L"Error setting GPU clock offsets: " << err << L"\n";
+                return 1;
+            }
+            NvGpuClockInfo after{};
+            if (nv.GetClockOffsets(after, err)) {
+                std::wcout << L"NVIDIA GPU P0 clock offsets applied: Core "
+                           << (after.core_offset_mhz >= 0 ? L"+" : L"") << after.core_offset_mhz
+                           << L" MHz, Memory " << (after.mem_offset_mhz >= 0 ? L"+" : L"")
+                           << after.mem_offset_mhz << L" MHz.\n";
+            } else {
+                std::wcout << L"NVIDIA GPU P0 clock offsets applied.\n";
+            }
+            return 0;
+        }
+        std::wcerr << L"Usage: badomen gpu oc get | set <core_mhz> <mem_mhz> | reset\n";
+        return 2;
+    }
+
     HpWmiBios bios;
     if (!ConnectBiosOrExplain(bios)) return 1;
     OmenHardware hw(bios);
@@ -771,11 +990,11 @@ int CmdGpuPower(const std::vector<std::wstring>& args) {
         if (args.size() == 3) {
             std::wstring p = ToLower(args[2]);
             if (p == L"min" || p == L"low") {
-                st = {false, false, 5, 0};
+                st = {false, false, 1, 87};
             } else if (p == L"med" || p == L"medium" || p == L"balanced") {
-                st = {true, false, 1, 0};
+                st = {true, false, 1, 87};
             } else if (p == L"max" || p == L"high" || p == L"boost") {
-                st = {true, true, 1, 0};
+                st = {true, true, 1, 87};
             } else {
                 std::wcerr << L"Unknown preset '" << args[2] << L"'. Use: min, med, max.\n";
                 return 2;
@@ -788,7 +1007,7 @@ int CmdGpuPower(const std::vector<std::wstring>& args) {
                 std::wcerr << L"Expected: <ctgp:0|1> <ppab:0|1> <dstate:1-5>\n";
                 return 2;
             }
-            st = {c != 0, p != 0, static_cast<uint8_t>(d), 0};
+            st = {c != 0, p != 0, static_cast<uint8_t>(d), 87};
         } else {
             std::wcerr << L"Usage: badomen gpupower set <min|med|max> OR set <ctgp> <ppab> <dstate>\n";
             return 2;
@@ -797,6 +1016,19 @@ int CmdGpuPower(const std::vector<std::wstring>& args) {
         if (!hw.SetGpuPower(st, err)) {
             std::wcerr << L"Error setting GPU power: " << err << L"\n";
             return 1;
+        }
+        // Re-apply Concurrent TDP (TPP) after 0x20008/0x22 when both cTGP & PPAB are enabled.
+        if (st.ctgp && st.ppab) {
+            SystemInfo sys{};
+            std::wstring serr;
+            QuerySystemInfo(sys, serr);
+            SystemDesignData design{};
+            if (hw.GetSystemDesignData(design, sys.baseboard_product, serr)) {
+                ProfilePowerTarget pt = ProfilePowerDefaults(
+                    ThermalProfile::Performance, design.shipping_adapter_watts,
+                    design.two_byte_power_limit_supported, design.default_concurrent_tdp);
+                if (pt.concurrent_tdp > 0) hw.SetConcurrentTdp(pt.concurrent_tdp, serr);
+            }
         }
         std::wcout << L"GPU power updated: cTGP=" << (st.ctgp ? L"ON" : L"OFF")
                    << L", PPAB=" << (st.ppab ? L"ON" : L"OFF")
@@ -1511,7 +1743,8 @@ int CmdPowerLimit(const std::vector<std::wstring>& args) {
         lim.icc_max_amps = has_icc ? static_cast<uint16_t>(icc) : 140;
         SanitizeBiosPowerLimits(lim, caps.design.shipping_adapter_watts, caps.design.two_byte_power_limit_supported);
 
-        if (!hw.SetCpuPowerLimits(lim.pl1_watts, lim.pl2_watts, caps.design.two_byte_power_limit_supported, err)) {
+        if (!hw.SetCpuPowerLimits(lim.pl1_watts, lim.pl2_watts, caps.design.two_byte_power_limit_supported,
+                                  err, IsIntelCpuName(sys.cpu_name))) {
             std::wcerr << L"Error setting PL1/PL2: " << err << L"\n";
             return 1;
         }
@@ -1643,6 +1876,93 @@ int CmdCleanCreek(const std::vector<std::wstring>& args) {
     return 2;
 }
 
+int CmdLoadLine(const std::vector<std::wstring>& args) {
+    if (args.size() < 2) {
+        std::wcerr << L"Usage: badomen llc get | set <level|default>\n";
+        return 2;
+    }
+    SystemInfo sys{};
+    std::wstring err;
+    QuerySystemInfo(sys, err);
+    HpWmiBios bios;
+    if (!ConnectBiosOrExplain(bios)) return 1;
+    OmenHardware hw(bios);
+
+    SystemDesignData design{};
+    hw.GetSystemDesignData(design, sys.baseboard_product, err);
+    if (design.load_line_levels == 0 || design.default_load_line == 0) {
+        std::wcerr << L"BIOS CPU Load-Line Calibration is not advertised in SystemDesignData[9] on this device.\n";
+        return 1;
+    }
+
+    std::wstring sub = ToLower(args[1]);
+    if (sub == L"get") {
+        uint8_t level = 0;
+        if (!hw.GetLoadLine(level, err)) {
+            std::wcerr << L"Error reading Load-Line Calibration: " << err << L"\n";
+            return 1;
+        }
+        std::wcout << L"BIOS CPU Load-Line Calibration : Level " << static_cast<int>(level)
+                   << L" / " << static_cast<int>(design.load_line_levels)
+                   << L" (BIOS default " << static_cast<int>(design.default_load_line) << L")\n";
+        return 0;
+    }
+    if (sub == L"set") {
+        if (args.size() < 3) {
+            std::wcerr << L"Usage: badomen llc set <1-" << static_cast<int>(design.load_line_levels)
+                       << L"|default>\n";
+            return 2;
+        }
+        uint32_t lvl = 0;
+        if (ToLower(args[2]) == L"default" || ToLower(args[2]) == L"reset") {
+            lvl = design.default_load_line;
+        } else if (!ParseUIntRange(args[2], 1, design.load_line_levels, lvl)) {
+            std::wcerr << L"Load-Line level must be 1.." << static_cast<int>(design.load_line_levels)
+                       << L" or 'default'.\n";
+            return 2;
+        }
+        if (!hw.SetLoadLine(static_cast<uint8_t>(lvl), design.load_line_levels, err)) {
+            std::wcerr << L"Error setting Load-Line Calibration: " << err << L"\n";
+            return 1;
+        }
+        std::wcout << L"BIOS CPU Load-Line Calibration set to Level " << lvl << L".\n";
+        return 0;
+    }
+    std::wcerr << L"Usage: badomen llc get | set <level|default>\n";
+    return 2;
+}
+
+int CmdXmp() {
+    SystemInfo sys{};
+    std::wstring err;
+    QuerySystemInfo(sys, err);
+    if (!sys.memory_modules.empty()) {
+        std::wcout << L"Installed DIMMs (" << sys.memory_modules.size() << L"):\n";
+        for (const auto& m : sys.memory_modules) {
+            std::wcout << L"  " << m.slot << L" : " << (m.capacity_mb / 1024ULL) << L" GB "
+                       << m.memory_type << L" @ " << m.speed_mhz << L" MT/s ("
+                       << m.manufacturer << L" " << m.part_number << L")\n";
+        }
+    }
+    HpWmiBios bios;
+    if (!ConnectBiosOrExplain(bios)) return 1;
+    OmenHardware hw(bios);
+    MemoryXmpInfo xmp{};
+    if (!hw.GetMemoryXmpInfo(xmp, err)) {
+        std::wcout << L"BIOS Memory XMP (0x20008/0x18) : Not advertised or unsupported on this device.\n";
+        return 0;
+    }
+    std::wcout << L"BIOS Memory XMP (0x20008/0x18):\n";
+    std::wcout << L"  Mode Index   : " << static_cast<int>(xmp.mode_index) << L"\n";
+    std::wcout << L"  HP Certified : " << (xmp.hp_certified ? L"Yes" : L"No") << L"\n";
+    if (!xmp.speeds_mhz.empty()) {
+        std::wcout << L"  XMP Speeds   :";
+        for (uint16_t s : xmp.speeds_mhz) std::wcout << L" " << s << L" MHz";
+        std::wcout << L"\n";
+    }
+    return 0;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
@@ -1680,6 +2000,8 @@ int wmain(int argc, wchar_t* argv[]) {
     if (cmd == L"display" || cmd == L"hz" || cmd == L"refresh") return CmdDisplay(args);
     if (cmd == L"monitor" || cmd == L"monitors" || cmd == L"ddc") return CmdMonitor(args);
     if (cmd == L"powerlimit" || cmd == L"pl" || cmd == L"tdp") return CmdPowerLimit(args);
+    if (cmd == L"llc" || cmd == L"loadline") return CmdLoadLine(args);
+    if (cmd == L"xmp" || cmd == L"memxmp") return CmdXmp();
     if (cmd == L"cleancreek" || cmd == L"dust") return CmdCleanCreek(args);
     if (cmd == L"power" || cmd == L"winpower") return CmdPower(args);
     if (cmd == L"watch" || cmd == L"omenkey") return CmdWatch(args);

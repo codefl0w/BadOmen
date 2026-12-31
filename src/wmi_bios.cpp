@@ -448,6 +448,53 @@ bool QuerySystemInfo(SystemInfo& out, std::wstring& err) {
                    return true;
                });
 
+    // Detect desktop vs laptop chassis via SMBIOS ChassisTypes (3..7,13,15,16 = desktop; 8..10,14,30..32 = mobile).
+    bool chassis_seen = false;
+    bool chassis_desktop = false;
+    query_rows(L"SELECT ChassisTypes FROM Win32_SystemEnclosure",
+               [&](IWbemClassObject* obj) {
+                   VARIANT vt;
+                   VariantInit(&vt);
+                   if (SUCCEEDED(obj->Get(L"ChassisTypes", 0, &vt, nullptr, nullptr))) {
+                       if ((vt.vt & VT_ARRAY) && vt.parray) {
+                           LONG lb = 0, ub = -1;
+                           if (SUCCEEDED(SafeArrayGetLBound(vt.parray, 1, &lb)) &&
+                               SUCCEEDED(SafeArrayGetUBound(vt.parray, 1, &ub))) {
+                               for (LONG i = lb; i <= ub; ++i) {
+                                   LONG code = 0;
+                                   if ((vt.vt & VT_TYPEMASK) == VT_I4 || (vt.vt & VT_TYPEMASK) == VT_UI4) {
+                                       SafeArrayGetElement(vt.parray, &i, &code);
+                                   } else if ((vt.vt & VT_TYPEMASK) == VT_I2 || (vt.vt & VT_TYPEMASK) == VT_UI2) {
+                                       USHORT u16 = 0;
+                                       SafeArrayGetElement(vt.parray, &i, &u16);
+                                       code = u16;
+                                   }
+                                   if (code > 0) {
+                                       chassis_seen = true;
+                                       if ((code >= 3 && code <= 7) || code == 13 || code == 15 || code == 16) {
+                                           chassis_desktop = true;
+                                       }
+                                   }
+                               }
+                           }
+                       }
+                       VariantClear(&vt);
+                   }
+                   return !chassis_seen;
+               });
+    if (chassis_seen) {
+        out.is_desktop = chassis_desktop;
+    } else {
+        std::wstring up = out.model;
+        for (auto& ch : up) ch = static_cast<wchar_t>(towupper(ch));
+        out.is_desktop = (up.find(L"DESKTOP") != std::wstring::npos ||
+                          up.find(L"25L") != std::wstring::npos ||
+                          up.find(L"30L") != std::wstring::npos ||
+                          up.find(L"35L") != std::wstring::npos ||
+                          up.find(L"40L") != std::wstring::npos ||
+                          up.find(L"45L") != std::wstring::npos);
+    }
+
     SafeRelease(svc);
     SafeRelease(loc);
     return true;

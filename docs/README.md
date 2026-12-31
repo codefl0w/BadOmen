@@ -54,7 +54,9 @@ Some advanced features in OMEN Gaming Hub do **not** use BIOS WMI at all:
 | HP BIOS hardware events (`hpqBEvnt`) | `root\wmi` WQL notification | **Yes** |
 | USB HID LampArray RGB | `hid.dll` + `setupapi.dll` | **No** |
 | CPU temperature (ACPI Thermal Zone) | `pdh.dll` (`PdhAddEnglishCounterW`) | **No** |
-| NVIDIA GPU telemetry | `nvml.dll` | **No** |
+| NVIDIA GPU telemetry | `nvml.dll` (guarded by `cfgmgr32.dll` D0/D3) | **No** |
+| NVIDIA Global Max Frame Rate (Eco 60 FPS Cap) | `nvapi64.dll` DRS (`FRL_FPS_ID` `0x10835002`) | **No** |
+| NVIDIA GPU P0 Core / Memory Clock Offsets | `nvapi64.dll` `GetPstates20` / `SetPstates20` | **Yes** (writes; read is No) |
 | CPU %, RAM, Battery / AC status | `kernel32.dll` | **No** |
 | System hardware inventory | `root\cimv2` WMI | **No** |
 | Display refresh rate switching | `user32.dll` (`ChangeDisplaySettingsExW`) | **No** |

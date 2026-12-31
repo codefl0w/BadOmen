@@ -1,3 +1,7 @@
+// What is strength if there is no weight to carry
+// What is the will to move, if it's not you I'll see
+
+
 #include "hid_lighting.h"
 
 #ifndef WIN32_LEAN_AND_MEAN

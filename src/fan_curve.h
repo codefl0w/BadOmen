@@ -1,5 +1,7 @@
 #pragma once
 
+#include "omen_hw.h"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -37,6 +39,10 @@ const wchar_t* FanCurvePresetName(FanCurvePreset preset);
 // Returns built-in default 5-point curves.
 FanCurvePoints GetFanCurvePreset(FanCurvePreset preset);
 
+// Returns HP-inspired per-profile adaptive fan curves used on sw_fan_control_supported
+// laptops when running in Auto fan mode on AC power (Balanced=cool/quiet, Perf=active, Unleashed=fast).
+FanCurvePoints GetProfileAutoFanCurve(ThermalProfile profile);
+
 // Detects whether a curve matches a built-in preset (otherwise Custom).
 FanCurvePreset DetectFanCurvePreset(const FanCurvePoints& pts);
 
@@ -68,22 +74,102 @@ FanCurveSensorReading ResolveFanCurveSensor(
     int bios_pch_temp_c = -1,
     int bios_vrm_temp_c = -1);
 
-// Stateful hysteresis & ramp-down damper so fans respond fast to heat spikes
-// without oscillating on 1-2 C sensor jitter.
+// Stateful EWMA temperature smoother + hysteresis & ramp-down damper so fans
+// ignore brief 1-second CPU boost spikes (e.g. Ryzen HX) while responding fast
+// to real sustained load and instantly to emergency temps (>= 92 C).
 class FanCurveController {
 public:
     void Reset();
 
-    // Evaluates target fan % with hysteresis deadband and smooth ramp-down damping.
+    // Evaluates target fan % from a single temperature with hysteresis & ramp-down damping.
     uint8_t Update(const FanCurvePoints& pts, int temp_c);
+
+    // Evaluates target fan % from multi-sensor live readings using HP-style asymmetric
+    // EWMA on CPU temp (slow up / fast down), fast GPU tracking, an independent chassis
+    // IR skin ramp (42..52 C), and instantaneous raw emergency override (>= 92 C CPU/GPU
+    // or >= 52 C chassis IR).
+    uint8_t UpdateSensors(
+        const FanCurvePoints& pts,
+        int raw_cpu_c,
+        int raw_gpu_c,
+        int raw_chassis_c);
 
     bool HasOutput() const { return initialized_; }
     uint8_t LastPct() const { return last_pct_; }
+    int SmoothedTempC() const { return smoothed_temp_c_; }
 
 private:
     bool initialized_ = false;
     uint8_t last_pct_ = 0;
     int last_trigger_temp_c_ = 0;
+    bool has_ewma_cpu_ = false;
+    double ewma_cpu_c_ = 0.0;
+    bool has_ewma_other_ = false;
+    double ewma_other_c_ = 0.0;
+    int smoothed_temp_c_ = 0;
+};
+
+// Independent 3-sensor dual-threshold step fan engine modeled directly on HP's
+// SwFanControl.FanControlTuning (separate CPU EWMA, GPU raw, and Chassis IR raw curves
+// with High/Low trigger hysteresis, 0 RPM idle mode, and BIOS FanTable RPM scaling).
+struct ProfileAutoFanTable {
+    double lambda_inc = 0.07;
+    double lambda_dec = 0.50;
+    bool allow_zero_rpm_idle = false;
+    std::vector<int> cpu_high_c;
+    std::vector<int> cpu_low_c;
+    std::vector<uint8_t> cpu_speed_pct;  // % of FanTable::MaxFan0Level (0 = idle stop)
+    std::vector<int> gpu_high_c;
+    std::vector<int> gpu_low_c;
+    std::vector<uint8_t> gpu_speed_pct;
+    std::vector<int> ir_high_c;
+    std::vector<int> ir_low_c;
+    std::vector<uint8_t> ir_speed_pct;
+};
+
+struct SwFanDecision {
+    uint8_t target_pct = 0;              // 0..100 (% of MaxFan0Level)
+    uint8_t target_cpu_level = 0;        // 100-RPM units (0 = idle stop)
+    int ewma_cpu_c = 0;
+    bool idle_mode = false;
+    const wchar_t* driver_sensor = L"CPU";  // Dominant sensor: CPU / GPU / IR / Idle / Safety
+};
+
+ProfileAutoFanTable GetProfileAutoFanTable(ThermalProfile profile);
+
+// Exact port of HP SwFanControl.FanTuning(ref step, temp, high, low, speeds).
+uint8_t StepDualThresholdFan(
+    int& step,
+    double temp_c,
+    const std::vector<int>& high_triggers,
+    const std::vector<int>& low_triggers,
+    const std::vector<uint8_t>& speeds);
+
+class SwFanController {
+public:
+    void Reset();
+
+    SwFanDecision Update(
+        ThermalProfile profile,
+        const FanTable& table,
+        int raw_cpu_c,
+        int raw_gpu_c,
+        int raw_ir_c,
+        bool force_step = false);
+
+    bool IsIdleMode() const { return last_idle_; }
+    double EwmaCpuC() const { return ewma_cpu_c_; }
+
+private:
+    bool has_ewma_cpu_ = false;
+    double ewma_cpu_c_ = 0.0;
+    int cpu_step_ = -1;
+    int gpu_step_ = -1;
+    int ir_step_ = -1;
+    bool last_idle_ = false;
+    uint8_t last_pct_ = 0;
+    const wchar_t* last_driver_ = L"CPU";
+    int tick_counter_ = 0;
 };
 
 }  // namespace badomen

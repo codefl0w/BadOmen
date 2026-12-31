@@ -5,7 +5,9 @@
 
 #include "automation.h"
 #include "fan_curve.h"
+#include "nvapi_ctrl.h"
 #include "omen_hw.h"
+#include "power_governor.h"
 #include "rgb_anim.h"
 
 #include <cstdint>
@@ -45,6 +47,13 @@ struct AppConfig {
 
     // BIOS Unleashed CPU power slider preferences (applied manually by user)
     BiosPowerLimits bios_power{};
+    uint8_t load_line_level = 0;  // 0 = BIOS default / untouched
+
+    // Closed-loop AC Adaptive Power Governor (IR surface temp, GPU power sharing, battery drain)
+    AdaptivePowerConfig adaptive_power{};
+
+    // Driverless NVAPI GPU tuning & Eco 60 FPS cap
+    GpuTuningConfig gpu_tuning{};
 
     // CleanCreek reverse-fan crash-recovery dirty flag
     bool clean_creek_dirty = false;

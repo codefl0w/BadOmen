@@ -11,6 +11,8 @@ add_library(badomen_core STATIC
     src/telemetry.cpp
     src/hid_lighting.cpp
     src/fan_curve.cpp
+    src/power_governor.cpp
+    src/nvapi_ctrl.cpp
     src/automation.cpp
     src/monitor_ddc.cpp
     src/config.cpp

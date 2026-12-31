@@ -60,17 +60,48 @@ Dynamically load `nvml.dll` (fallback `C:\Windows\System32\nvml.dll`) via `LoadL
 | `nvmlDeviceGetClockInfo` | - | `0` = Graphics clock (MHz), `2` = Memory clock (MHz) |
 | `nvmlDeviceGetMemoryInfo` | - | `{ uint64 total; uint64 free; uint64 used; }` (bytes) |
 
-Note: On Optimus / Hybrid laptops while the dGPU is asleep (D3cold), polling NVML frequently can wake the dGPU. Avoid polling faster than every 1.5-2 seconds when the UI is hidden or idle.
+### Zero-Wake Hybrid/Optimus dGPU Power Guard (`cfgmgr32.dll` + `setupapi.dll`)
+
+Polling NVML unconditionally wakes a Runtime-D3 sleeping NVIDIA dGPU on Hybrid/Optimus laptops, burning 15-20 W at idle. Match HP's `DeviceDriverHelper.TryGetDevicePowerState` before calling `nvmlInit` or `nvmlDeviceGet*`:
+
+1. Enumerate present display interfaces via `SetupDiGetClassDevsW(&GUID_DISPLAY_DEVICE_ARRIVAL, ..., DIGCF_DEVICEINTERFACE | DIGCF_PRESENT)` where `GUID_DISPLAY_DEVICE_ARRIVAL = {5B45201D-F2F2-4F3B-85BB-30FF1F953599}`.
+2. Match `SPDRP_HARDWAREID` starting with `PCI\VEN_10DE` and cache its `DEVINST`.
+3. Before every NVML query, call `CM_Get_DevNode_Status` and `CM_Get_DevNode_Registry_PropertyW(devinst, 31 /* CM_DRP_DEVICE_POWER_DATA */, ..., &cm_power_data, ...)`.
+4. Only query NVML when `problem == 0` and `cm_power_data.PD_MostRecentPowerState == PowerDeviceD0`. When `PowerDeviceD3`, skip NVML completely and report `Sleeping (D3)`.
+
+### Dynamic NVAPI Controls (`nvapi64.dll` via `nvapi_QueryInterface`)
+
+Reference implementation: [src/nvapi_ctrl.h](../src/nvapi_ctrl.h), [src/nvapi_ctrl.cpp](../src/nvapi_ctrl.cpp).
+
+Load `nvapi64.dll` lazily and resolve functions via `nvapi_QueryInterface(uint32_t id)` (no NVAPI SDK static `.lib` or HP `NvidiaApi.dll` / `NvidiaOC.exe` required):
+
+| Interface ID | Function | Usage |
+| --- | --- | --- |
+| `0x0150E828` | `NvAPI_Initialize` | Initialize NVAPI |
+| `0xD22BDD7E` | `NvAPI_Unload` | Clean unload on shutdown |
+| `0xE5AC921F` | `NvAPI_EnumPhysicalGPUs` | Enumerate primary NVIDIA physical GPU handle |
+| `0x6FF81213` | `NvAPI_GPU_GetPstates20` | Read P-State 0 (`pstateId=0`) Core (`domainId=0`) & Memory (`domainId=4`) offsets & min/max ranges in kHz (`sizeof = 0x1CF8`, `version = 0x21CF8`) |
+| `0x0F4DAE6B` | `NvAPI_GPU_SetPstates20` | Write P-State 0 Core (`domainId=0`) & Memory (`domainId=4`) offsets in kHz (`offset_mhz * 1000`; requires Administrator) |
+| `0x0694D52E` / `0xDAD9CFF8` | `NvAPI_DRS_CreateSession` / `DestroySession` | Open/close NVIDIA Driver Settings session |
+| `0x375DBD6B` / `0xFCBC7E14` | `NvAPI_DRS_LoadSettings` / `SaveSettings` | Load/persist NVIDIA Control Panel global profile |
+| `0xDA8466A0` | `NvAPI_DRS_GetBaseProfile` | Retrieve base global DRS profile handle |
+| `0x73BF8338` / `0x577DD202` | `NvAPI_DRS_GetSetting` / `SetSetting` | Read/write setting ID `0x10835002` (`FRL_FPS_ID` Global Max Frame Rate, `0` = Off or `20..1000` FPS; `sizeof = 0x3020`, `version = 0x13020`, `u32CurrentValue` at offset `0x201C`) |
 
 ---
 
-## 3. Windows Power Mode Overlay (`powrprof.dll`)
+## 3. Windows Power Mode Sync (`powrprof.dll`)
 
-OMEN Gaming Hub syncs thermal profiles with Windows 10/11's Modern Power Mode slider (the same control exposed in Windows Settings -> System -> Power & battery).
+OMEN Gaming Hub syncs thermal profiles with Windows 11's persistent per-AC/DC Power Mode setting (Windows Settings -> System -> Power & battery), falling back to the legacy overlay API on Windows 10.
 
 - **DLL**: `powrprof.dll` (dynamically loaded)
-- **Get**: `DWORD WINAPI PowerGetActualOverlayScheme(GUID* ActualOverlayGuid)`
-- **Set**: `DWORD WINAPI PowerSetActiveOverlayScheme(const GUID* OverlaySchemeGuid)`
+- **Windows 11 Native AC/DC APIs (preferred, persists across AC/DC switches)**:
+  - `DWORD WINAPI PowerGetUserConfiguredACPowerMode(GUID* PowerModeGuid)`
+  - `DWORD WINAPI PowerGetUserConfiguredDCPowerMode(GUID* PowerModeGuid)`
+  - `DWORD WINAPI PowerSetUserConfiguredACPowerMode(const GUID* PowerModeGuid)`
+  - `DWORD WINAPI PowerSetUserConfiguredDCPowerMode(const GUID* PowerModeGuid)`
+- **Windows 10 / Legacy Fallback**:
+  - `DWORD WINAPI PowerGetActualOverlayScheme(GUID* ActualOverlayGuid)`
+  - `DWORD WINAPI PowerSetActiveOverlayScheme(const GUID* OverlaySchemeGuid)`
 
 ### Overlay GUID Constants
 

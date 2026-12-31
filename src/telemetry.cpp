@@ -1,9 +1,15 @@
+// Once with your warmth there was light
+// Now I am but a husk
+// And my face a thousand burning memories
+// I will burn with them
+
 #include "telemetry.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <setupapi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 
@@ -11,6 +17,7 @@
 #include <cmath>
 #include <cwctype>
 #include <set>
+#include <vector>
 
 namespace badomen {
 
@@ -48,6 +55,15 @@ using FnNvmlGetMem = nvmlReturn_t (*)(nvmlDevice_t, nvmlMemory_t*);
 constexpr unsigned int kNvmlClockGraphics = 0;
 constexpr unsigned int kNvmlClockMem = 2;
 
+// Matches HP DeviceDriverHelper.DisplayAdapterDeviceInterfaceClassGuid & cfgmgr32 D0/D3 check.
+constexpr GUID kGuidDisplayInterface = {
+    0x5B45201D, 0xF2F2, 0x4F3B, {0x85, 0xBB, 0x30, 0xFF, 0x1F, 0x95, 0x35, 0x99}};
+constexpr ULONG kCmDrpDevicePowerData = 31u;
+constexpr ULONG kDnHasProblem = 0x00000400u;
+
+using FnCmGetDevNodeStatus = DWORD(WINAPI*)(PULONG, PULONG, DWORD, ULONG);
+using FnCmGetDevNodeRegPropW = DWORD(WINAPI*)(DWORD, ULONG, PULONG, PVOID, PULONG, ULONG);
+
 // Windows Power Mode Overlay GUIDs (same ones used by Windows Settings & HP OMEN Hub).
 // Best Power Efficiency: {961cc777-2547-4f9d-8174-7d86181b8a7a}
 constexpr GUID kGuidBestEfficiency = {
@@ -61,6 +77,23 @@ constexpr GUID kGuidBestPerformance = {
 
 using FnPowerGetActualOverlay = DWORD(WINAPI*)(GUID*);
 using FnPowerSetActiveOverlay = DWORD(WINAPI*)(const GUID*);
+// Windows 11 native AC/DC user-configured power mode APIs (matches HP PowerManagementHelper).
+using FnPowerGetUserMode = DWORD(WINAPI*)(GUID*);
+using FnPowerSetUserMode = DWORD(WINAPI*)(const GUID*);
+
+WinPowerOverlay GuidToWinPowerOverlay(const GUID& g) {
+    if (IsEqualGUID(g, kGuidBestEfficiency)) return WinPowerOverlay::BestEfficiency;
+    if (IsEqualGUID(g, kGuidBestPerformance)) return WinPowerOverlay::BestPerformance;
+    return WinPowerOverlay::Balanced;
+}
+
+bool IsCurrentlyOnAcPower() {
+    SYSTEM_POWER_STATUS sps{};
+    if (GetSystemPowerStatus(&sps)) {
+        return sps.ACLineStatus != 0;
+    }
+    return true;
+}
 
 uint64_t FileTimeToU64(const FILETIME& ft) {
     return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
@@ -82,13 +115,143 @@ std::wstring ToLower(std::wstring s) {
 
 }  // namespace
 
+bool IsNvidiaPciHardwareId(const std::wstring& hwid) {
+    std::wstring low = ToLower(hwid);
+    return low.rfind(L"pci\\ven_10de", 0) == 0;
+}
+
+NvDevicePowerState ClassifyDevicePowerState(
+    uint32_t devnode_status,
+    uint32_t problem_code,
+    uint32_t device_power_state) {
+    if ((devnode_status & kDnHasProblem) != 0 && problem_code != 0) {
+        return NvDevicePowerState::Disabled;
+    }
+    if (device_power_state == static_cast<uint32_t>(PowerDeviceD0)) {
+        return NvDevicePowerState::ActiveD0;
+    }
+    if (device_power_state >= static_cast<uint32_t>(PowerDeviceD1) &&
+        device_power_state <= static_cast<uint32_t>(PowerDeviceD3)) {
+        return NvDevicePowerState::SleepingD3;
+    }
+    return NvDevicePowerState::Unknown;
+}
+
 NvmlMonitor::NvmlMonitor() {
+    cfgmgr_dll_ = LoadLibraryW(L"cfgmgr32.dll");
+    has_nv_pci_ = FindNvidiaDevInst();
+
+    // Never call nvmlInit while the dGPU is asleep in Runtime D3 (avoids waking it in Hybrid mode).
+    NvDevicePowerState pstate = has_nv_pci_ ? QueryPowerState() : NvDevicePowerState::Unknown;
+    if (pstate == NvDevicePowerState::ActiveD0 || pstate == NvDevicePowerState::Unknown) {
+        EnsureNvmlInit();
+    }
+}
+
+NvmlMonitor::~NvmlMonitor() {
+    ShutdownNvml();
+    if (cfgmgr_dll_) {
+        FreeLibrary(static_cast<HMODULE>(cfgmgr_dll_));
+        cfgmgr_dll_ = nullptr;
+    }
+}
+
+bool NvmlMonitor::FindNvidiaDevInst() {
+    nv_devinst_ = 0;
+    GUID cls = kGuidDisplayInterface;
+    HDEVINFO info = SetupDiGetClassDevsW(&cls, nullptr, nullptr, DIGCF_DEVICEINTERFACE | DIGCF_PRESENT);
+    if (info == INVALID_HANDLE_VALUE) return false;
+
+    bool found = false;
+    SP_DEVINFO_DATA dev_data{};
+    dev_data.cbSize = sizeof(dev_data);
+    std::vector<wchar_t> buf(2048, L'\0');
+    for (DWORD idx = 0; SetupDiEnumDeviceInfo(info, idx, &dev_data); ++idx) {
+        DWORD reg_type = 0;
+        DWORD req_bytes = 0;
+        if (!SetupDiGetDeviceRegistryPropertyW(
+                info, &dev_data, SPDRP_HARDWAREID, &reg_type,
+                reinterpret_cast<PBYTE>(buf.data()),
+                static_cast<DWORD>(buf.size() * sizeof(wchar_t)), &req_bytes) ||
+            reg_type != REG_MULTI_SZ) {
+            continue;
+        }
+        const wchar_t* p = buf.data();
+        const wchar_t* end = buf.data() + (req_bytes / sizeof(wchar_t));
+        while (p < end && *p) {
+            std::wstring entry(p);
+            if (IsNvidiaPciHardwareId(entry)) {
+                nv_devinst_ = static_cast<uint32_t>(dev_data.DevInst);
+                // Cache friendly device description so Sleeping (D3) still shows the GPU name.
+                if (cached_name_.empty()) {
+                    wchar_t desc[256]{};
+                    DWORD dt = 0, db = 0;
+                    if (SetupDiGetDeviceRegistryPropertyW(
+                            info, &dev_data, SPDRP_DEVICEDESC, &dt,
+                            reinterpret_cast<PBYTE>(desc), sizeof(desc), &db) && desc[0]) {
+                        cached_name_ = desc;
+                    }
+                }
+                found = true;
+                break;
+            }
+            p += entry.size() + 1;
+        }
+        if (found) break;
+    }
+    SetupDiDestroyDeviceInfoList(info);
+    return found;
+}
+
+NvDevicePowerState NvmlMonitor::QueryPowerState() {
+    if (!cfgmgr_dll_) return NvDevicePowerState::Unknown;
+    if (!has_nv_pci_) {
+        has_nv_pci_ = FindNvidiaDevInst();
+        if (!has_nv_pci_) return NvDevicePowerState::Unknown;
+    }
+
+    HMODULE cm = static_cast<HMODULE>(cfgmgr_dll_);
+    auto pStatus = reinterpret_cast<FnCmGetDevNodeStatus>(GetProcAddress(cm, "CM_Get_DevNode_Status"));
+    auto pRegProp = reinterpret_cast<FnCmGetDevNodeRegPropW>(GetProcAddress(cm, "CM_Get_DevNode_Registry_PropertyW"));
+    if (!pStatus || !pRegProp) return NvDevicePowerState::Unknown;
+
+    ULONG dev_status = 0;
+    ULONG problem = 0;
+    if (pStatus(&dev_status, &problem, nv_devinst_, 0) != 0) {
+        // DevInst stale (e.g. driver reload / MUX switch): re-scan once.
+        has_nv_pci_ = FindNvidiaDevInst();
+        if (!has_nv_pci_ || pStatus(&dev_status, &problem, nv_devinst_, 0) != 0) {
+            return NvDevicePowerState::Unknown;
+        }
+    }
+
+    if ((dev_status & kDnHasProblem) != 0 && problem != 0) {
+        return NvDevicePowerState::Disabled;
+    }
+
+    CM_POWER_DATA pd{};
+    ULONG pd_len = sizeof(pd);
+    ULONG reg_type = 0;
+    if (pRegProp(nv_devinst_, kCmDrpDevicePowerData, &reg_type, &pd, &pd_len, 0) != 0 ||
+        reg_type != REG_BINARY || pd_len < sizeof(CM_POWER_DATA) || pd.PD_Size < sizeof(CM_POWER_DATA)) {
+        return NvDevicePowerState::Unknown;
+    }
+
+    return ClassifyDevicePowerState(dev_status, problem, static_cast<uint32_t>(pd.PD_MostRecentPowerState));
+}
+
+bool NvmlMonitor::EnsureNvmlInit() {
+    if (ready_) return true;
+    if (nvml_init_failed_) return false;
+
     HMODULE mod = LoadLibraryW(L"nvml.dll");
     if (!mod) {
-        // Fallback standard NVIDIA driver store location.
         mod = LoadLibraryW(L"C:\\Windows\\System32\\nvml.dll");
     }
-    if (!mod) return;
+    if (!mod) {
+        nvml_init_failed_ = true;
+        return false;
+    }
 
     auto init = reinterpret_cast<FnNvmlInit>(GetProcAddress(mod, "nvmlInit_v2"));
     if (!init) init = reinterpret_cast<FnNvmlInit>(GetProcAddress(mod, "nvmlInit"));
@@ -99,7 +262,8 @@ NvmlMonitor::NvmlMonitor() {
 
     if (!init || !get_count || !get_handle || init() != kNvmlSuccess) {
         FreeLibrary(mod);
-        return;
+        nvml_init_failed_ = true;
+        return false;
     }
 
     unsigned int count = 0;
@@ -108,15 +272,17 @@ NvmlMonitor::NvmlMonitor() {
         auto shutdown = reinterpret_cast<FnNvmlShutdown>(GetProcAddress(mod, "nvmlShutdown"));
         if (shutdown) shutdown();
         FreeLibrary(mod);
-        return;
+        nvml_init_failed_ = true;
+        return false;
     }
 
     dll_ = mod;
     device_ = dev;
     ready_ = true;
+    return true;
 }
 
-NvmlMonitor::~NvmlMonitor() {
+void NvmlMonitor::ShutdownNvml() {
     if (dll_) {
         HMODULE mod = static_cast<HMODULE>(dll_);
         if (ready_) {
@@ -132,7 +298,23 @@ NvmlMonitor::~NvmlMonitor() {
 
 bool NvmlMonitor::Poll(NvidiaTelemetry& out) {
     out = NvidiaTelemetry{};
-    if (!ready_ || !dll_ || !device_) return false;
+
+    // Guard against waking a Runtime-D3 sleeping dGPU in Hybrid/Optimus mode.
+    NvDevicePowerState pstate = has_nv_pci_ ? QueryPowerState() : NvDevicePowerState::Unknown;
+    if (pstate == NvDevicePowerState::SleepingD3) {
+        out.available = false;
+        out.sleeping = true;
+        out.name = cached_name_;
+        out.driver_version = cached_driver_;
+        return false;
+    }
+    if (pstate == NvDevicePowerState::Disabled) {
+        out.available = false;
+        out.sleeping = false;
+        return false;
+    }
+
+    if (!EnsureNvmlInit() || !dll_ || !device_) return false;
 
     HMODULE mod = static_cast<HMODULE>(dll_);
     auto get_name = reinterpret_cast<FnNvmlGetName>(GetProcAddress(mod, "nvmlDeviceGetName"));
@@ -145,16 +327,19 @@ bool NvmlMonitor::Poll(NvidiaTelemetry& out) {
     auto get_mem = reinterpret_cast<FnNvmlGetMem>(GetProcAddress(mod, "nvmlDeviceGetMemoryInfo"));
 
     out.available = true;
+    out.sleeping = false;
     if (get_name) {
         char name_buf[96]{};
         if (get_name(device_, name_buf, sizeof(name_buf)) == kNvmlSuccess) {
             out.name = AnsiToWide(name_buf);
+            cached_name_ = out.name;
         }
     }
     if (get_driver) {
         char drv_buf[80]{};
         if (get_driver(drv_buf, sizeof(drv_buf)) == kNvmlSuccess) {
             out.driver_version = AnsiToWide(drv_buf);
+            cached_driver_ = out.driver_version;
         }
     }
     if (get_temp) {
@@ -173,7 +358,14 @@ bool NvmlMonitor::Poll(NvidiaTelemetry& out) {
     if (get_power) {
         unsigned int mw = 0;
         if (get_power(device_, &mw) == kNvmlSuccess) {
-            out.power_watts = static_cast<double>(mw) / 1000.0;
+            double w = static_cast<double>(mw) / 1000.0;
+            // Filter sporadic NVML overflow spikes (matches HP NvidiaGPU.UpdatePowerAndPCIE).
+            if (w <= 600.0) {
+                out.power_watts = w;
+                last_power_watts_ = w;
+            } else {
+                out.power_watts = last_power_watts_;
+            }
         }
     }
     if (get_plim) {
@@ -450,16 +642,29 @@ bool GetWinPowerOverlay(WinPowerOverlay& out) {
     HMODULE mod = LoadLibraryW(L"powrprof.dll");
     if (!mod) return false;
 
-    auto fn = reinterpret_cast<FnPowerGetActualOverlay>(
-        GetProcAddress(mod, "PowerGetActualOverlayScheme"));
     bool ok = false;
-    if (fn) {
+    // Prefer Windows 11 native AC/DC user-configured power mode API (persists across AC/DC switches).
+    const bool on_ac = IsCurrentlyOnAcPower();
+    auto fn_win11 = reinterpret_cast<FnPowerGetUserMode>(
+        GetProcAddress(mod, on_ac ? "PowerGetUserConfiguredACPowerMode" : "PowerGetUserConfiguredDCPowerMode"));
+    if (fn_win11) {
         GUID g{};
-        if (fn(&g) == ERROR_SUCCESS) {
-            if (IsEqualGUID(g, kGuidBestEfficiency)) out = WinPowerOverlay::BestEfficiency;
-            else if (IsEqualGUID(g, kGuidBestPerformance)) out = WinPowerOverlay::BestPerformance;
-            else out = WinPowerOverlay::Balanced;
+        if (fn_win11(&g) == ERROR_SUCCESS) {
+            out = GuidToWinPowerOverlay(g);
             ok = true;
+        }
+    }
+
+    // Fallback for Windows 10 / older builds.
+    if (!ok) {
+        auto fn = reinterpret_cast<FnPowerGetActualOverlay>(
+            GetProcAddress(mod, "PowerGetActualOverlayScheme"));
+        if (fn) {
+            GUID g{};
+            if (fn(&g) == ERROR_SUCCESS) {
+                out = GuidToWinPowerOverlay(g);
+                ok = true;
+            }
         }
     }
     FreeLibrary(mod);
@@ -483,11 +688,31 @@ bool SetWinPowerOverlay(WinPowerOverlay mode, std::wstring& err) {
         return false;
     }
 
+    // Prefer Windows 11 native AC/DC user-configured power mode API (matches HP Entry.SyncWindowsPowerMode).
+    const bool on_ac = IsCurrentlyOnAcPower();
+    auto fn_get11 = reinterpret_cast<FnPowerGetUserMode>(
+        GetProcAddress(mod, on_ac ? "PowerGetUserConfiguredACPowerMode" : "PowerGetUserConfiguredDCPowerMode"));
+    auto fn_set11 = reinterpret_cast<FnPowerSetUserMode>(
+        GetProcAddress(mod, on_ac ? "PowerSetUserConfiguredACPowerMode" : "PowerSetUserConfiguredDCPowerMode"));
+    if (fn_set11) {
+        GUID cur{};
+        if (fn_get11 && fn_get11(&cur) == ERROR_SUCCESS && IsEqualGUID(cur, *guid)) {
+            FreeLibrary(mod);
+            return true;
+        }
+        DWORD rc11 = fn_set11(guid);
+        if (rc11 == ERROR_SUCCESS) {
+            FreeLibrary(mod);
+            return true;
+        }
+    }
+
+    // Fallback for Windows 10 / older builds.
     auto fn = reinterpret_cast<FnPowerSetActiveOverlay>(
         GetProcAddress(mod, "PowerSetActiveOverlayScheme"));
     if (!fn) {
         FreeLibrary(mod);
-        err = L"PowerSetActiveOverlayScheme unavailable on this Windows version.";
+        err = L"Windows Power Mode API unavailable on this Windows version.";
         return false;
     }
 

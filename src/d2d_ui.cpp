@@ -1,3 +1,8 @@
+// I'm not to be feared
+// Not to be resentful to
+// And I will let you be
+// Never forgetting you
+
 #include "d2d_ui.h"
 
 #include <algorithm>

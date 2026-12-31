@@ -217,6 +217,22 @@ const wchar_t* UsbTypeCScenarioName(uint8_t code) {
     }
 }
 
+const wchar_t* SmartAdapterStatusName(SmartAdapterStatus status) {
+    switch (status) {
+        case SmartAdapterStatus::NotSupported:     return L"Standard";
+        case SmartAdapterStatus::MeetsRequirement: return L"OK (Full Rating)";
+        case SmartAdapterStatus::BelowRequirement: return L"Under-Wattage";
+        case SmartAdapterStatus::BatteryPower:     return L"Battery";
+        case SmartAdapterStatus::NotFunctioning:   return L"Fault / Not Functioning";
+        case SmartAdapterStatus::ConnectedTypeC:   return L"USB-C PD";
+        default:                                   return L"Unknown";
+    }
+}
+
+bool IsIntelCpuName(const std::wstring& cpu_name) {
+    return ToUpper(cpu_name).find(L"INTEL") != std::wstring::npos;
+}
+
 bool ParseHexColor(const std::wstring& text, RgbColor& out) {
     std::wstring s = text;
     if (!s.empty() && s[0] == L'#') {
@@ -259,9 +275,55 @@ SystemDesignData DecodeSystemDesignData(const std::vector<uint8_t>& buf, const s
     out.sw_fan_control_supported = (buf[4] & 0x01u) != 0;
     out.extreme_mode_supported = (buf[4] & 0x02u) != 0;
     out.extreme_mode_unlocked = (buf[4] & 0x04u) != 0;
+    out.dt_bios_fan_control = (buf[4] & 0x08u) != 0;
     out.two_byte_power_limit_supported = (buf[4] & 0x10u) != 0;
+    out.default_pl4_watts = buf[5];
+    out.bios_defined_oc_supported = (buf[6] & 0x01u) != 0;
     out.gpu_support_mask = buf[7];
+    if (buf.size() > 8) {
+        out.default_concurrent_tdp = buf[8];
+    }
+    if (buf.size() > 9) {
+        out.load_line_levels = buf[9] & 0x0Fu;
+        out.default_load_line = static_cast<uint8_t>((buf[9] >> 4) & 0x0Fu);
+    }
+    if (buf.size() > 10) {
+        out.sensor_mask = buf[10];
+        out.use_board_sensor_as_ir = ((buf[10] & 0x01u) == 0) && ((buf[10] & 0x02u) != 0);
+    }
+    if (buf.size() > 11) {
+        out.hotkey_fn_p_flag = (buf[11] & 0x01u) != 0;
+        out.hotkey_fn_f1_flag = (buf[11] & 0x02u) != 0;
+    }
     return out;
+}
+
+AdapterStatusInfo DecodeAdapterStatus(const std::vector<uint8_t>& buf) {
+    AdapterStatusInfo out{};
+    if (buf.size() < 4) return out;
+    out.valid = true;
+    out.status = (buf[0] <= 5) ? static_cast<SmartAdapterStatus>(buf[0]) : SmartAdapterStatus::Unknown;
+    out.supports_barrel = (buf[1] & 0x80u) != 0;
+    out.usbc_design_watts = static_cast<int>(buf[2]) * 5;
+    out.adapter_watts = (buf[3] != 0xFFu) ? (static_cast<int>(buf[3]) * 5) : 0;
+
+    // Matches HP PerformanceControlHelper.IsLowWattage (0x01 / 0x0F).
+    if (out.status == SmartAdapterStatus::ConnectedTypeC) {
+        out.low_wattage = (out.adapter_watts > 0 && out.adapter_watts < out.usbc_design_watts) ||
+                          (out.supports_barrel && out.usbc_design_watts == 0);
+    } else if (out.status == SmartAdapterStatus::BelowRequirement ||
+               out.status == SmartAdapterStatus::NotFunctioning) {
+        out.low_wattage = true;
+    } else {
+        out.low_wattage = false;
+    }
+    return out;
+}
+
+bool DecodeThermalThrottling(const std::vector<uint8_t>& buf) {
+    // Verified from HP PowerControlBase.GetIsThermalThrottling (0x20008 / 0x35):
+    // returns throttling flag in data[2] == 1 (NOT data[0]).
+    return buf.size() >= 3 && buf[2] == 1u;
 }
 
 uint8_t EncodeThermalPolicyByte(ThermalProfile profile, ThermalPolicyVersion ver) {
@@ -269,10 +331,12 @@ uint8_t EncodeThermalPolicyByte(ThermalProfile profile, ThermalPolicyVersion ver
         return 0x04u;  // L8 / Extreme / Unleashed policy (same on V0 and V1)
     }
     if (ver == ThermalPolicyVersion::V1) {
+        // Matches HP PerformanceControlHelper.SetFanMode + PowerControlBase.CurrentMode:
+        // Eco maps to L2 (0x30) + cTGP=0/PPAB=0, whereas Cool/Quiet maps to L4 (0x50).
         switch (profile) {
             case ThermalProfile::Balanced:
             case ThermalProfile::Eco:
-                return 0x30u;  // L2: Default / Balanced / Eco base policy
+                return 0x30u;  // L2: Default / Balanced / Eco policy
             case ThermalProfile::Performance:
                 return 0x31u;  // L7: Performance policy
             case ThermalProfile::Cool:
@@ -326,13 +390,57 @@ FanTable ParseFanTable(const std::vector<uint8_t>& buf) {
     return table;
 }
 
+std::vector<uint8_t> FanLevelsForCpuRpm(const FanTable& table, uint8_t cpu_level_100rpm) {
+    if (!table.valid()) return {};
+    if (cpu_level_100rpm == 0) {
+        return std::vector<uint8_t>(table.num_fans, 0u);
+    }
+
+    // Matches HP SwFanControlTable.GetSameLevelFans(cpuFan):
+    // find the highest row whose fan0 <= cpu_level, apply fan1 differential offset,
+    // and use table row values directly for fan2+ on 3-fan notebooks.
+    int matched = -1;
+    for (int i = static_cast<int>(table.rows.size()) - 1; i >= 0; --i) {
+        if (!table.rows[i].fan_levels.empty() && cpu_level_100rpm >= table.rows[i].fan_levels[0]) {
+            matched = i;
+            break;
+        }
+    }
+    const FanTableRow& row = (matched >= 0) ? table.rows[static_cast<size_t>(matched)] : table.rows.front();
+
+    std::vector<uint8_t> out;
+    out.reserve(table.num_fans);
+    out.push_back(std::min<uint8_t>(cpu_level_100rpm, 254));
+    for (size_t i = 1; i < table.num_fans; ++i) {
+        if (i >= row.fan_levels.size()) {
+            out.push_back(0);
+        } else if (row.fan_levels[i] == 0) {
+            out.push_back(0);
+        } else if (i == 1) {
+            int diff = static_cast<int>(row.fan_levels[1]) - static_cast<int>(row.fan_levels[0]);
+            int gpu_lvl = std::clamp<int>(static_cast<int>(cpu_level_100rpm) + diff, 0, 254);
+            out.push_back(static_cast<uint8_t>(gpu_lvl));
+        } else {
+            out.push_back(row.fan_levels[i]);
+        }
+    }
+    return out;
+}
+
 std::vector<uint8_t> FanLevelsForPercent(const FanTable& table, uint8_t percent) {
     if (!table.valid()) return {};
     uint8_t p = std::min<uint8_t>(percent, 100);
-    size_t max_idx = table.rows.size() - 1;
-    size_t idx = static_cast<size_t>(std::lround((static_cast<double>(p) / 100.0) * static_cast<double>(max_idx)));
-    idx = std::min(idx, max_idx);
-    return table.rows[idx].fan_levels;
+    // Matches HP PerformanceControlHelper.SetSwFanControlLevelManualSlider:
+    // continuous 100-RPM range from MinRpm to MaxRpm, then differential GPU mapping.
+    uint8_t min_lvl = table.MinFan0Level();
+    uint8_t max_lvl = table.MaxFan0Level();
+    if (max_lvl <= min_lvl) {
+        return FanLevelsForCpuRpm(table, max_lvl);
+    }
+    int target_cpu = static_cast<int>(min_lvl) +
+                     static_cast<int>(std::lround((static_cast<double>(p) / 100.0) *
+                                                  static_cast<double>(max_lvl - min_lvl)));
+    return FanLevelsForCpuRpm(table, static_cast<uint8_t>(std::clamp(target_cpu, 0, 254)));
 }
 
 std::vector<FanRole> DecodeFanRoles(
@@ -369,12 +477,92 @@ void SanitizeBiosPowerLimits(BiosPowerLimits& p, uint16_t max_psu_watts, bool tw
     p.icc_max_amps = std::clamp<uint16_t>(p.icc_max_amps, 60, 240);
 }
 
-std::vector<uint8_t> EncodePowerLimits1Byte(uint8_t pl1_watts, uint8_t pl2_watts) {
-    // Verified from PowerControlBase.SetPowerLimit (0x20008 / 0x29):
-    // byte[0] = PL2, byte[1] = PL1, byte[2] = 0xFF (skip PL4), byte[3] = 0xFF (skip concurrent TDP).
+GpuPowerState GpuPowerForProfile(ThermalProfile profile) {
+    // Matches HP AdaptivePowerControlV1.UpdateTgpPpab + GpuData.GPS_MAX (87 C / 0x57).
+    switch (profile) {
+        case ThermalProfile::Eco:
+        case ThermalProfile::Cool:
+        case ThermalProfile::Quiet:
+            return {false, false, 1, 87};
+        case ThermalProfile::Balanced:
+            return {false, true, 1, 87};
+        case ThermalProfile::Performance:
+        case ThermalProfile::Unleashed:
+            return {true, true, 1, 87};
+        default:
+            return {false, true, 1, 87};
+    }
+}
+
+ProfilePowerTarget ProfilePowerDefaults(
+    ThermalProfile profile,
+    uint16_t max_psu_watts,
+    bool two_byte_supported,
+    uint8_t default_concurrent_tdp) {
+    ProfilePowerTarget t{};
+    if (max_psu_watts >= 270) {
+        switch (profile) {
+            case ThermalProfile::Eco:
+            case ThermalProfile::Cool:
+            case ThermalProfile::Quiet:       t = {35, 45, 0}; break;
+            case ThermalProfile::Balanced:    t = {60, 85, 0}; break;
+            case ThermalProfile::Performance: t = {70, 100, 80}; break;
+            case ThermalProfile::Unleashed:   t = {100, 130, 85}; break;
+            default:                          t = {60, 85, 0}; break;
+        }
+    } else if (max_psu_watts >= 190 || max_psu_watts == 0) {
+        // Matches 200W-250W OMEN 16 class (e.g., HP 8E35: Balanced 55W, Perf 60W, Unleashed 80W, TPP 72W).
+        switch (profile) {
+            case ThermalProfile::Eco:
+            case ThermalProfile::Cool:
+            case ThermalProfile::Quiet:       t = {35, 45, 0}; break;
+            case ThermalProfile::Balanced:    t = {55, 75, 0}; break;
+            case ThermalProfile::Performance: t = {60, 85, 72}; break;
+            case ThermalProfile::Unleashed:   t = {80, 105, 72}; break;
+            default:                          t = {55, 75, 0}; break;
+        }
+    } else {
+        // Compact 120W-180W Victus / Transcend 14 class.
+        switch (profile) {
+            case ThermalProfile::Eco:
+            case ThermalProfile::Cool:
+            case ThermalProfile::Quiet:       t = {25, 35, 0}; break;
+            case ThermalProfile::Balanced:    t = {40, 55, 0}; break;
+            case ThermalProfile::Performance: t = {48, 65, 55}; break;
+            case ThermalProfile::Unleashed:   t = {60, 80, 60}; break;
+            default:                          t = {40, 55, 0}; break;
+        }
+    }
+    if (default_concurrent_tdp > 0 &&
+        (profile == ThermalProfile::Performance || profile == ThermalProfile::Unleashed)) {
+        // Respect SystemDesignData[8] (DefaultConcurrentTdp): never drop below BIOS baseline.
+        if (t.concurrent_tdp < default_concurrent_tdp) {
+            t.concurrent_tdp = default_concurrent_tdp;
+        }
+    }
+    BiosPowerLimits lim{t.pl1_watts, t.pl2_watts, 140, 140};
+    SanitizeBiosPowerLimits(lim, max_psu_watts, two_byte_supported);
+    t.pl1_watts = lim.pl1_watts;
+    t.pl2_watts = lim.pl2_watts;
+    return t;
+}
+
+std::vector<uint8_t> EncodePowerLimits1Byte(uint8_t pl1_watts, uint8_t pl2_watts, bool is_intel) {
+    // Verified from HP PowerControlBase.SetPowerLimit (0x20008 / 0x29):
+    // byte[0] = PL2 (forced 0xFF on Intel platforms; on AMD defaults to pl1 when pl2==0),
+    // byte[1] = PL1, byte[2] = 0xFF (skip PL4), byte[3] = 0xFF (skip concurrent TDP).
     uint8_t p1 = std::min<uint8_t>(pl1_watts, 254);
-    uint8_t p2 = std::min<uint8_t>(pl2_watts, 254);
+    uint8_t p2 = 0xFFu;
+    if (!is_intel) {
+        p2 = (pl2_watts == 0) ? p1 : std::min<uint8_t>(pl2_watts, 254);
+    }
     return {p2, p1, 0xFFu, 0xFFu};
+}
+
+std::vector<uint8_t> EncodeConcurrentTdp1Byte(uint8_t tpp_watts) {
+    // Verified from PowerControlBase.SetConcurrentTdp (0x20008 / 0x29):
+    // byte[0..2] = 0xFF (leave PL2/PL1/PL4 unchanged), byte[3] = concurrent TDP (TPP) value.
+    return {0xFFu, 0xFFu, 0xFFu, std::min<uint8_t>(tpp_watts, 254)};
 }
 
 std::vector<uint8_t> EncodePl41Byte(uint8_t pl4_watts) {
@@ -419,6 +607,55 @@ std::vector<uint8_t> EncodeIccMaxPayload(uint16_t icc_amps) {
     buf[1] = 0x0Fu;
     buf[2] = static_cast<uint8_t>(icc_amps & 0xFFu);
     buf[3] = static_cast<uint8_t>((icc_amps >> 8) & 0xFFu);
+    return buf;
+}
+
+std::vector<uint8_t> EncodeLoadLinePayload(uint8_t level) {
+    // Verified from PerformanceControlHelper.SetLoadLine (0x20008 / 0x37, 128 bytes):
+    // [0]=0x00, [1]=0x0D, [2]=level (1..load_line_levels).
+    std::vector<uint8_t> buf(128, 0);
+    buf[0] = 0x00u;
+    buf[1] = 0x0Du;
+    buf[2] = level;
+    return buf;
+}
+
+uint8_t DecodeLoadLineResponse(const std::vector<uint8_t>& buf) {
+    return (buf.size() >= 3) ? buf[2] : 0u;
+}
+
+MemoryXmpInfo DecodeMemoryXmpInfo(const std::vector<uint8_t>& buf) {
+    // Verified from DeviceLibSingletonModel.CheckMemoryOCByWMI & GetXMPMemorySpeedData (0x20008 / 0x18):
+    // [0] = mode index, [2] == 1 => HP certified XMP, [3..] = big-endian uint16 speed entries in MHz.
+    MemoryXmpInfo out{};
+    if (buf.size() < 5) {
+        return out;
+    }
+    out.mode_index = buf[0];
+    out.hp_certified = (buf[2] == 1u);
+    for (size_t i = 3; i + 1 < buf.size(); i += 2) {
+        uint16_t mhz = static_cast<uint16_t>((static_cast<uint16_t>(buf[i]) << 8) | buf[i + 1]);
+        if (mhz == 0) continue;
+        if (mhz >= 800 && mhz <= 16000) {
+            out.speeds_mhz.push_back(mhz);
+        }
+    }
+    out.valid = out.hp_certified || !out.speeds_mhz.empty();
+    return out;
+}
+
+std::vector<uint8_t> EncodeDesktopFanLevels(const std::vector<uint8_t>& levels_pct) {
+    // Verified from PerformanceControlHelper.DtSetFanLevel & DynamicFanCurve.SetFanSpeeds (0x20008 / 0x32):
+    // 128-byte payload; bytes[0..6] hold per-fan duty (0..100) or 0xFF to leave slot unchanged.
+    std::vector<uint8_t> buf(128, 0);
+    for (size_t i = 0; i < 7; ++i) {
+        buf[i] = 0xFFu;
+    }
+    size_t n = std::min<size_t>(levels_pct.size(), 7);
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t v = levels_pct[i];
+        buf[i] = (v == 0xFFu) ? 0xFFu : std::min<uint8_t>(v, 100);
+    }
     return buf;
 }
 
@@ -541,20 +778,33 @@ BacklightState DecodeBrightnessByte(uint8_t raw_byte) {
     return st;
 }
 
-void OmenHardware::ProbeCapabilities(OmenCapabilities& out, const std::wstring& board_id) {
+void OmenHardware::ProbeCapabilities(
+    OmenCapabilities& out,
+    const std::wstring& board_id,
+    bool is_desktop) {
     out = OmenCapabilities{};
+    out.is_desktop = is_desktop;
     std::wstring err;
 
     // 1. SystemDesignData (0x20008 / 0x28)
     GetSystemDesignData(out.design, board_id, err);
     out.sw_fan_control_supported = out.design.sw_fan_control_supported;
+    out.load_line_supported = (out.design.load_line_levels > 0 && out.design.default_load_line > 0);
+    if (out.load_line_supported) {
+        uint8_t ll = 0;
+        if (GetLoadLine(ll, err) && ll > 0) {
+            out.current_load_line = ll;
+        } else {
+            out.current_load_line = out.design.default_load_line;
+        }
+    }
 
     // 2. GPU Switcher (modern via SystemDesignData[7], or legacy via 0x01/0x52)
     if (GetSupportedGpuModes(out.gpu_support_mask, out.gpu_switcher_legacy, err)) {
         out.gpu_switcher_supported = (out.gpu_support_mask != 0);
     }
 
-    // 3. Fans (count, roles, table, max fan)
+    // 3. Fans (count, roles, table, max fan, desktop per-fan)
     bool ocp = false, otp = false;
     if (GetFanCountAndProtection(out.fan_count, ocp, otp, err) && out.fan_count == 0) {
         out.fan_count = 0;
@@ -567,10 +817,15 @@ void OmenHardware::ProbeCapabilities(OmenCapabilities& out, const std::wstring& 
         if (out.fan_count == 0) out.fan_count = out.fan_table.num_fans;
         out.sw_fan_control_supported = true;
     }
+    out.desktop_sw_fan_supported =
+        out.is_desktop && !out.design.dt_bios_fan_control && !out.fan_roles.empty();
     bool max_fan_val = false;
     out.max_fan_supported = GetMaxFan(max_fan_val, err);
 
-    // 4. GPU Power Control (cTGP / PPAB)
+    // 4. BIOS Memory XMP Info (0x20008 / 0x18, read-only)
+    GetMemoryXmpInfo(out.memory_xmp, err);
+
+    // 5. GPU Power Control (cTGP / PPAB)
     GpuPowerState gp{};
     out.gpu_power_supported = GetGpuPower(gp, err);
 
@@ -742,6 +997,11 @@ bool OmenHardware::GetFanCountAndProtection(
     return true;
 }
 
+bool OmenHardware::SendHeartbeat(bool& out_ocp, bool& out_otp, std::wstring& err) {
+    uint8_t fans = 0;
+    return GetFanCountAndProtection(fans, out_ocp, out_otp, err);
+}
+
 bool OmenHardware::GetFanRoles(
     std::vector<FanRole>& out_roles,
     bool& out_clean_creek,
@@ -778,7 +1038,10 @@ bool OmenHardware::GetFanTable(FanTable& out_table, std::wstring& err) {
     return true;
 }
 
-bool OmenHardware::GetFanSpeeds(std::vector<uint32_t>& out_rpms, std::wstring& err) {
+bool OmenHardware::GetFanSpeeds(
+    std::vector<uint32_t>& out_rpms,
+    std::wstring& err,
+    uint8_t expected_fan_count) {
     out_rpms.clear();
     std::vector<uint8_t> zeros(4, 0);
     WmiBiosResult res = bios_.Execute(
@@ -787,7 +1050,14 @@ bool OmenHardware::GetFanSpeeds(std::vector<uint32_t>& out_rpms, std::wstring& e
         err = res.error_message;
         return false;
     }
-    // HP returns fan speeds in units of 100 RPM terminated by 0 (or fan count).
+    if (expected_fan_count > 0) {
+        size_t n = std::min<size_t>(expected_fan_count, res.data.size());
+        for (size_t i = 0; i < n; ++i) {
+            out_rpms.push_back(static_cast<uint32_t>(res.data[i]) * 100u);
+        }
+        return true;
+    }
+    // Fallback when fan count is unknown: HP returns 100-RPM speeds terminated by 0.
     for (uint8_t b : res.data) {
         if (b == 0) break;
         out_rpms.push_back(static_cast<uint32_t>(b) * 100u);
@@ -820,6 +1090,18 @@ bool OmenHardware::SetMaxFan(bool on, std::wstring& err) {
         return false;
     }
     return true;
+}
+
+bool OmenHardware::EnterSoftwareFanControl(
+    ThermalProfile profile,
+    ThermalPolicyVersion ver,
+    std::wstring& err) {
+    // Verified from HP Entry.ApplySettings / PowerControlBase.IsNBBiosFanControl:
+    // Max Fan must be cleared and 0x20008/0x1A sent with fanControlByBios = 0 before
+    // driving 0x20008/0x2E, otherwise the EC BIOS fan loop fights or overrides manual levels.
+    std::wstring max_err;
+    SetMaxFan(false, max_err);
+    return SetThermalProfile(profile, ver, false, err);
 }
 
 bool OmenHardware::SetFanLevels(const std::vector<uint8_t>& levels_100rpm, std::wstring& err) {
@@ -861,6 +1143,35 @@ bool OmenHardware::SetFanAuto(ThermalProfile profile, ThermalPolicyVersion ver, 
     std::wstring rst_err;
     SetFanLevels({0, 0}, rst_err);
     return SetThermalProfile(profile, ver, true, err);
+}
+
+bool OmenHardware::GetDesktopFanLevels(std::vector<uint8_t>& out_levels, std::wstring& err) {
+    out_levels.clear();
+    std::vector<uint8_t> zeros(4, 0);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeGetFanLevel, zeros, 128);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    size_t n = std::min<size_t>(7, res.data.size());
+    out_levels.assign(res.data.begin(), res.data.begin() + static_cast<ptrdiff_t>(n));
+    return !out_levels.empty();
+}
+
+bool OmenHardware::SetDesktopFanLevels(const std::vector<uint8_t>& levels_pct, std::wstring& err) {
+    if (levels_pct.empty()) {
+        err = L"No desktop fan levels specified.";
+        return false;
+    }
+    std::vector<uint8_t> payload = EncodeDesktopFanLevels(levels_pct);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeDtSetFanLevel, payload, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    return true;
 }
 
 bool OmenHardware::IsLegacyCleanCreekSupported(bool& out_supported, std::wstring& err) {
@@ -930,7 +1241,8 @@ bool OmenHardware::SetCpuPowerLimits(
     uint16_t pl1_watts,
     uint16_t pl2_watts,
     bool use_two_byte,
-    std::wstring& err) {
+    std::wstring& err,
+    bool is_intel) {
     if (use_two_byte || pl1_watts > 254 || pl2_watts > 254) {
         std::vector<uint8_t> payload = EncodePowerLimits2Byte(pl1_watts, pl2_watts);
         WmiBiosResult res = bios_.Execute(
@@ -942,7 +1254,19 @@ bool OmenHardware::SetCpuPowerLimits(
         return true;
     }
     std::vector<uint8_t> payload = EncodePowerLimits1Byte(
-        static_cast<uint8_t>(pl1_watts), static_cast<uint8_t>(pl2_watts));
+        static_cast<uint8_t>(pl1_watts), static_cast<uint8_t>(pl2_watts), is_intel);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeSetPowerLimit, payload, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    return true;
+}
+
+bool OmenHardware::SetConcurrentTdp(uint8_t tpp_watts, std::wstring& err) {
+    if (tpp_watts == 0) return true;
+    std::vector<uint8_t> payload = EncodeConcurrentTdp1Byte(tpp_watts);
     WmiBiosResult res = bios_.Execute(
         wmi_cmd::kGamingControl, wmi_cmd::kTypeSetPowerLimit, payload, 4);
     if (!res.ok()) {
@@ -982,6 +1306,47 @@ bool OmenHardware::SetCpuIccMax(uint16_t icc_amps, std::wstring& err) {
         return false;
     }
     return true;
+}
+
+bool OmenHardware::GetLoadLine(uint8_t& out_level, std::wstring& err) {
+    out_level = 0;
+    std::vector<uint8_t> payload = {0x00u, 0x0Du, 0x00u, 0x00u};
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeGetPowerLimitExt, payload, 128);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    out_level = DecodeLoadLineResponse(res.data);
+    return true;
+}
+
+bool OmenHardware::SetLoadLine(uint8_t level, uint8_t max_levels, std::wstring& err) {
+    if (level == 0 || (max_levels > 0 && level > max_levels)) {
+        err = L"Load-Line Calibration level out of supported range.";
+        return false;
+    }
+    std::vector<uint8_t> payload = EncodeLoadLinePayload(level);
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeSetPowerLimitExt, payload, 4);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    return true;
+}
+
+bool OmenHardware::GetMemoryXmpInfo(MemoryXmpInfo& out_info, std::wstring& err) {
+    out_info = MemoryXmpInfo{};
+    std::vector<uint8_t> payload = {0x00u};
+    WmiBiosResult res = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeGetMemoryOc, payload, 128);
+    if (!res.ok()) {
+        err = res.error_message;
+        return false;
+    }
+    out_info = DecodeMemoryXmpInfo(res.data);
+    return out_info.valid;
 }
 
 bool OmenHardware::GetGpuPower(GpuPowerState& out_state, std::wstring& err) {
@@ -1045,12 +1410,17 @@ BiosSensors OmenHardware::GetBiosSensors() {
 PowerDiagnostics OmenHardware::GetPowerDiagnostics() {
     PowerDiagnostics p{};
 
-    // AC Adapter power rating (0x01 / 0x0F -> byte[3] * 5 W)
+    // Smart AC Adapter status & wattage (0x01 / 0x0F -> bytes[0..3])
     WmiBiosResult adp = bios_.Execute(
         wmi_cmd::kBiosConfigRead, wmi_cmd::kTypeAdapterStatus, {}, 4);
-    if (adp.ok() && adp.data.size() >= 4 && adp.data[3] != 0xFFu) {
-        p.has_adapter = true;
-        p.adapter_watts = static_cast<int>(adp.data[3]) * 5;
+    if (adp.ok() && adp.data.size() >= 4) {
+        AdapterStatusInfo ai = DecodeAdapterStatus(adp.data);
+        if (ai.valid && (ai.adapter_watts > 0 || ai.status != SmartAdapterStatus::NotSupported)) {
+            p.has_adapter = (ai.adapter_watts > 0);
+            p.adapter_watts = ai.adapter_watts;
+            p.adapter_status = ai.status;
+            p.low_wattage_adapter = ai.low_wattage;
+        }
     }
 
     // USB Type-C scenario (0x2000B / 0x01)
@@ -1078,13 +1448,13 @@ PowerDiagnostics OmenHardware::GetPowerDiagnostics() {
         p.has_protection = true;
     }
 
-    // Thermal throttling flag (0x20008 / 0x35, in={0, 4, 0, 0})
+    // Thermal throttling flag (0x20008 / 0x35, in={0, 4, 0, 0} -> data[2] == 1)
     std::vector<uint8_t> thr_in = {0, 4, 0, 0};
     WmiBiosResult thr = bios_.Execute(
         wmi_cmd::kGamingControl, wmi_cmd::kTypeGetThrottling, thr_in, 128);
-    if (thr.ok() && !thr.data.empty()) {
+    if (thr.ok() && thr.data.size() >= 3) {
         p.has_throttling = true;
-        p.thermal_throttling = (thr.data[0] != 0);
+        p.thermal_throttling = DecodeThermalThrottling(thr.data);
     }
 
     return p;

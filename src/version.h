@@ -7,8 +7,8 @@ namespace badomen {
 
 // App version and build ID metadata.
 inline constexpr const wchar_t* kAppName = L"BadOmen";
-inline constexpr const wchar_t* kAppVersion = L"v0.1.0";
-inline constexpr const wchar_t* kBuildIdPrefix = L"1108";
+inline constexpr const wchar_t* kAppVersion = L"v0.2.0";
+inline constexpr const wchar_t* kBuildIdPrefix = L"1108"; // Let all see, a symbol to me, one that keeps me here, but for how much longer?
 inline constexpr const wchar_t* kAuthorName = L"fl0w";
 inline constexpr const wchar_t* kAuthorWebsite = L"https://codefl0w.xyz";
 inline constexpr const wchar_t* kDonateUrl = L"https://buymeacoffee.com/fl0w";

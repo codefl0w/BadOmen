@@ -130,6 +130,25 @@ bool LoadAppConfig(AppConfig& out) {
         GetPrivateProfileIntW(L"BiosPower", L"Pl4Watts", 140, path.c_str()), 60u, 300u));
     out.bios_power.icc_max_amps = static_cast<uint16_t>(std::clamp<UINT>(
         GetPrivateProfileIntW(L"BiosPower", L"IccMaxAmps", 140, path.c_str()), 60u, 240u));
+    out.load_line_level = static_cast<uint8_t>(std::clamp<UINT>(
+        GetPrivateProfileIntW(L"BiosPower", L"LoadLineLevel", 0, path.c_str()), 0u, 15u));
+
+    // Adaptive Power Governor
+    out.adaptive_power.enabled = GetPrivateProfileIntW(L"AdaptivePower", L"Enabled", 1, path.c_str()) != 0;
+    out.adaptive_power.unleashed_surface_temp_c = static_cast<uint8_t>(std::clamp<UINT>(
+        GetPrivateProfileIntW(L"AdaptivePower", L"UnleashedSurfaceTempC", 54, path.c_str()), 42u, 54u));
+    out.adaptive_power.max_battery_drain_pct = static_cast<uint8_t>(std::clamp<UINT>(
+        GetPrivateProfileIntW(L"AdaptivePower", L"MaxBatteryDrainPct", 20, path.c_str()), 10u, 40u));
+
+    // Driverless NVAPI GPU tuning & Eco 60 FPS cap
+    out.gpu_tuning.eco_fps_cap_enabled = GetPrivateProfileIntW(L"GpuTuning", L"EcoFpsCap", 0, path.c_str()) != 0;
+    out.gpu_tuning.eco_fps_cap_active = GetPrivateProfileIntW(L"GpuTuning", L"EcoFpsCapActive", 0, path.c_str()) != 0;
+    out.gpu_tuning.saved_pre_eco_fps = GetPrivateProfileIntW(L"GpuTuning", L"SavedPreEcoFps", 0, path.c_str());
+    out.gpu_tuning.core_offset_mhz = std::clamp<int>(
+        static_cast<int>(GetPrivateProfileIntW(L"GpuTuning", L"CoreOffsetMhz", 0, path.c_str())), -250, 250);
+    out.gpu_tuning.mem_offset_mhz = std::clamp<int>(
+        static_cast<int>(GetPrivateProfileIntW(L"GpuTuning", L"MemOffsetMhz", 0, path.c_str())), -500, 1000);
+
     out.clean_creek_dirty = GetPrivateProfileIntW(L"CleanCreek", L"Active", 0, path.c_str()) != 0;
     return true;
 }
@@ -198,6 +217,19 @@ bool SaveAppConfig(const AppConfig& cfg) {
     write_int(L"BiosPower", L"Pl2Watts", cfg.bios_power.pl2_watts);
     write_int(L"BiosPower", L"Pl4Watts", cfg.bios_power.pl4_watts);
     write_int(L"BiosPower", L"IccMaxAmps", cfg.bios_power.icc_max_amps);
+    write_int(L"BiosPower", L"LoadLineLevel", cfg.load_line_level);
+
+    // Adaptive Power Governor
+    write_int(L"AdaptivePower", L"Enabled", cfg.adaptive_power.enabled ? 1 : 0);
+    write_int(L"AdaptivePower", L"UnleashedSurfaceTempC", cfg.adaptive_power.unleashed_surface_temp_c);
+    write_int(L"AdaptivePower", L"MaxBatteryDrainPct", cfg.adaptive_power.max_battery_drain_pct);
+
+    // Driverless NVAPI GPU tuning & Eco 60 FPS cap
+    write_int(L"GpuTuning", L"EcoFpsCap", cfg.gpu_tuning.eco_fps_cap_enabled ? 1 : 0);
+    write_int(L"GpuTuning", L"EcoFpsCapActive", cfg.gpu_tuning.eco_fps_cap_active ? 1 : 0);
+    write_int(L"GpuTuning", L"SavedPreEcoFps", static_cast<int>(cfg.gpu_tuning.saved_pre_eco_fps));
+    write_int(L"GpuTuning", L"CoreOffsetMhz", cfg.gpu_tuning.core_offset_mhz);
+    write_int(L"GpuTuning", L"MemOffsetMhz", cfg.gpu_tuning.mem_offset_mhz);
     return true;
 }
 

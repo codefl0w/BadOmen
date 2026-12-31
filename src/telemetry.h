@@ -18,6 +18,7 @@ enum class WinPowerOverlay : uint8_t {
 
 struct NvidiaTelemetry {
     bool available = false;
+    bool sleeping = false;  // True when Hybrid/Optimus dGPU is in Runtime D3 sleep (not woken)
     std::wstring name;
     std::wstring driver_version;
     int temp_c = -1;
@@ -30,6 +31,17 @@ struct NvidiaTelemetry {
     uint64_t vram_used_mb = 0;
     uint64_t vram_total_mb = 0;
 };
+
+enum class NvDevicePowerState : uint8_t {
+    Unknown = 0,
+    ActiveD0 = 1,
+    SleepingD3 = 2,
+    Disabled = 3,
+};
+
+// Pure helpers for NVIDIA PCI D0/D3 sleep detection (matches HP DeviceDriverHelper).
+bool IsNvidiaPciHardwareId(const std::wstring& hwid);
+NvDevicePowerState ClassifyDevicePowerState(uint32_t devnode_status, uint32_t problem_code, uint32_t device_power_state);
 
 struct SystemTelemetry {
     double cpu_usage_pct = -1.0;
@@ -51,6 +63,8 @@ struct DisplayModeInfo {
 };
 
 // Dynamic NVIDIA NVML reader (loads nvml.dll at runtime if present).
+// Checks Windows cfgmgr32 D0/D3 device power state before querying NVML so a sleeping
+// Hybrid/Optimus dGPU is never woken up by background telemetry polling.
 class NvmlMonitor {
 public:
     NvmlMonitor();
@@ -59,13 +73,26 @@ public:
     NvmlMonitor(const NvmlMonitor&) = delete;
     NvmlMonitor& operator=(const NvmlMonitor&) = delete;
 
-    bool Available() const { return ready_; }
+    bool Available() const { return ready_ || has_nv_pci_; }
     bool Poll(NvidiaTelemetry& out);
 
 private:
+    NvDevicePowerState QueryPowerState();
+    bool FindNvidiaDevInst();
+    bool EnsureNvmlInit();
+    void ShutdownNvml();
+
     void* dll_ = nullptr;
     void* device_ = nullptr;
     bool ready_ = false;
+    bool nvml_init_failed_ = false;
+
+    void* cfgmgr_dll_ = nullptr;
+    uint32_t nv_devinst_ = 0;
+    bool has_nv_pci_ = false;
+    std::wstring cached_name_;
+    std::wstring cached_driver_;
+    double last_power_watts_ = 0.0;
 };
 
 // Stateful CPU usage sampler using GetSystemTimes().

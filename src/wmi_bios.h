@@ -47,6 +47,7 @@ struct SystemInfo {
     std::wstring bios_version;
     std::wstring os_caption;
     std::wstring os_build;
+    bool is_desktop = false;
 
     std::wstring cpu_name;
     uint32_t cpu_cores = 0;

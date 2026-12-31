@@ -27,7 +27,9 @@
 #include "hid_lighting.h"
 #include "hub_control.h"
 #include "monitor_ddc.h"
+#include "nvapi_ctrl.h"
 #include "omen_hw.h"
+#include "power_governor.h"
 #include "rgb_anim.h"
 #include "telemetry.h"
 #include "version.h"
@@ -129,6 +131,11 @@ enum HitId : int {
     ID_BTN_PWR_APPLY = 256,
     ID_BTN_PWR_RESET = 257,
     ID_BTN_CLEANCREEK = 258,
+    ID_TOGGLE_ADAPTIVE_PWR = 259,
+    ID_SLIDER_SURF_TEMP = 260,
+    ID_SLIDER_BATT_DRAIN = 261,
+    ID_BTN_LLC_DEC = 262,
+    ID_BTN_LLC_INC = 263,
 
     // Lighting & Animations
     ID_KB_ZONE_BASE = 300,      // 300..303
@@ -148,6 +155,12 @@ enum HitId : int {
     ID_GPU_OPTIMUS = 402,
     ID_GPU_UMA = 403,
     ID_BTN_GPU_APPLY = 410,
+    ID_TOGGLE_ECO_FPS_CAP = 411,
+    ID_SLIDER_GPU_CORE = 412,
+    ID_SLIDER_GPU_MEM = 413,
+    ID_BTN_GPU_OC_APPLY = 414,
+    ID_BTN_GPU_OC_BOOST = 415,
+    ID_BTN_GPU_OC_RESET = 416,
     ID_TOGGLE_AUTOSTART = 420,
     ID_TOGGLE_CLOSE_TRAY = 421,
     ID_TOGGLE_START_MIN = 422,
@@ -223,6 +236,11 @@ enum class HwCmdKind {
     NotifyUserHz,
     ApplyBiosPowerLimits,
     ResetBiosPowerLimits,
+    UpdateAdaptivePowerConfig,
+    SetLoadLine,
+    RefreshNvApi,
+    ToggleEcoFpsCap,
+    ApplyGpuClocks,
     StartCleanCreek,
     StopCleanCreek,
     ScanMonitors,
@@ -248,6 +266,8 @@ struct HwCmd {
     uint8_t value = 0;
     uint32_t u32_val = 0;
     uint32_t vcp_val = 0;
+    int int_a = 0;
+    int int_b = 0;
     GpuPowerState gpu_power{};
     BiosPowerLimits bios_power{};
     FourZoneColors colors{};
@@ -255,6 +275,7 @@ struct HwCmd {
     GpuMode gpu_mode = GpuMode::Unknown;
     FanCurvePoints curve_points = GetFanCurvePreset(FanCurvePreset::Balanced);
     AutomationConfig auto_cfg{};
+    AdaptivePowerConfig adaptive_power{};
     std::wstring text;
 };
 
@@ -276,10 +297,14 @@ struct SharedSnapshot {
     bool manual_fan_active = false;
     uint8_t manual_fan_pct = 50;
     bool fan_curve_active = false;
+    bool profile_fan_active = false;
     uint8_t fan_curve_target_pct = 0;
+    uint32_t fan_target_rpm = 0;
+    bool fan_idle_mode = false;
     int fan_curve_temp_c = 0;
     bool fan_curve_has_cpu = false;
     std::wstring fan_curve_source;
+    std::wstring fan_driver_sensor;
     bool clean_creek_running = false;
     int clean_creek_remaining_sec = 0;
 
@@ -291,8 +316,18 @@ struct SharedSnapshot {
     bool auto_game_boost_active = false;
     std::wstring auto_active_game;
 
+    bool gov_active = false;
+    uint16_t gov_active_pl1 = 0;
+    PowerClipReason gov_clip_reason = PowerClipReason::None;
+
     GpuPowerState gpu_power{};
     GpuMode current_gpu_mode = GpuMode::Unknown;
+
+    bool nvapi_queried = false;
+    bool nvapi_fps_ok = false;
+    uint32_t nvapi_max_fps = 0;
+    bool nvapi_eco_cap_active = false;
+    NvGpuClockInfo nvapi_clocks{};
 
     FourZoneColors zone_colors{};
     BacklightState backlight{true, 100, 0xE4};
@@ -322,6 +357,7 @@ struct AppState {
     int disp_subtab = 0;  // 0=GPU MUX, 1=External Monitors
     int selected_mon_idx = 0;
     bool monitors_auto_scanned = false;
+    bool nvapi_auto_queried = false;
     int about_ver_clicks = 0;
     int hovered_id = ID_NONE;
     int dragging_slider_id = ID_NONE;
@@ -617,10 +653,11 @@ void HardwareWorkerMain(AppState* st) {
     bool sync_win_power = st->cfg.sync_win_power;
     local.effective_profile = current_profile;
 
-    // Custom fan curve state
+    // Custom fan curve & HP-style 3-sensor Profile Auto fan state
     FanCurvePoints curve_points = st->cfg.fan_curve_points;
     SanitizeFanCurve(curve_points);
     FanCurveController curve_ctrl;
+    SwFanController sw_fan_ctrl;
     std::vector<uint8_t> curve_last_lvls;
 
     // Battery / AC & Game Auto-Boost state
@@ -629,10 +666,70 @@ void HardwareWorkerMain(AppState* st) {
     AutomationEngine auto_engine;
     std::wstring cached_running_game;
 
+    // Closed-loop AC Adaptive Power Governor state
+    AdaptivePowerConfig adaptive_cfg = st->cfg.adaptive_power;
+    AdaptivePowerGovernor power_gov;
+    bool manual_pl_override = false;
+    uint16_t manual_pl1_watts = st->cfg.bios_power.pl1_watts;
+
+    // Lazy dynamic NVAPI controller (Eco 60 FPS cap + opt-in P0 GPU clock offsets)
+    NvApiController nvapi;
+    GpuTuningConfig gpu_tuning = st->cfg.gpu_tuning;
+    local.nvapi_eco_cap_active = gpu_tuning.eco_fps_cap_active;
+
+    auto persist_eco_fps_state = [&]() {
+        std::wstring p = GetConfigFilePath();
+        WritePrivateProfileStringW(L"GpuTuning", L"EcoFpsCapActive",
+                                   gpu_tuning.eco_fps_cap_active ? L"1" : L"0", p.c_str());
+        std::wstring fps_s = std::to_wstring(gpu_tuning.saved_pre_eco_fps);
+        WritePrivateProfileStringW(L"GpuTuning", L"SavedPreEcoFps", fps_s.c_str(), p.c_str());
+    };
+
+    auto sync_eco_fps_cap = [&](ThermalProfile prof) {
+        if (!gpu_tuning.eco_fps_cap_enabled && !gpu_tuning.eco_fps_cap_active) return;
+        std::wstring nerr;
+        if (gpu_tuning.eco_fps_cap_enabled && prof == ThermalProfile::Eco) {
+            if (!gpu_tuning.eco_fps_cap_active) {
+                uint32_t prior = 0;
+                if (nvapi.GetMaxFrameRate(prior, nerr)) {
+                    gpu_tuning.saved_pre_eco_fps = IsValidMaxFrameRate(prior) ? prior : 0u;
+                    uint32_t target = ComputeEcoTargetFps(gpu_tuning.saved_pre_eco_fps);
+                    if (nvapi.SetMaxFrameRate(target, nerr)) {
+                        gpu_tuning.eco_fps_cap_active = true;
+                        local.nvapi_fps_ok = true;
+                        local.nvapi_max_fps = target;
+                        local.nvapi_eco_cap_active = true;
+                        persist_eco_fps_state();
+                    }
+                }
+            }
+        } else if (gpu_tuning.eco_fps_cap_active) {
+            uint32_t restore = IsValidMaxFrameRate(gpu_tuning.saved_pre_eco_fps)
+                                   ? gpu_tuning.saved_pre_eco_fps : 0u;
+            if (nvapi.SetMaxFrameRate(restore, nerr)) {
+                gpu_tuning.eco_fps_cap_active = false;
+                local.nvapi_fps_ok = true;
+                local.nvapi_max_fps = restore;
+                local.nvapi_eco_cap_active = false;
+                persist_eco_fps_state();
+            }
+        }
+    };
+
     LARGE_INTEGER anim_freq{};
     LARGE_INTEGER anim_start{};
     QueryPerformanceFrequency(&anim_freq);
     QueryPerformanceCounter(&anim_start);
+
+    using clock = std::chrono::steady_clock;
+    auto next_telemetry = clock::now() + std::chrono::milliseconds(2000);
+    auto next_fan_keepalive = clock::now() + std::chrono::seconds(25);
+    auto next_heartbeat = clock::now() + std::chrono::seconds(30);
+    auto next_bg_bios_sensors = clock::now();
+    auto next_game_scan = clock::now() + std::chrono::milliseconds(1500);
+    auto next_anim = clock::now();
+    clock::time_point clean_creek_end{};
+    clock::time_point next_cc_tick{};
 
     auto publish = [&](bool post_msg = true) {
         local.effective_profile = current_profile;
@@ -649,6 +746,166 @@ void HardwareWorkerMain(AppState* st) {
         }
     };
 
+    auto should_run_profile_auto_fans = [&](ThermalProfile prof) -> bool {
+        return local.bios_ready &&
+               local.caps.sw_fan_control_supported &&
+               local.caps.fan_table.valid() &&
+               local.tel.on_ac_power &&
+               !local.max_fan_on &&
+               !local.manual_fan_active &&
+               !local.fan_curve_active &&
+               !local.clean_creek_running &&
+               (prof == ThermalProfile::Balanced ||
+                prof == ThermalProfile::Performance ||
+                prof == ThermalProfile::Unleashed);
+    };
+
+    auto step_fan_curve = [&](bool force_write) {
+        int active_ir = local.caps.design.use_board_sensor_as_ir
+                            ? local.bios_sensors.ambient_temp_c
+                            : local.bios_sensors.ir_temp_c;
+        auto sr = ResolveFanCurveSensor(
+            local.tel.cpu_temp_c,
+            local.tel.nv.available ? local.tel.nv.temp_c : -1,
+            active_ir,
+            local.bios_sensors.pch_temp_c,
+            local.bios_sensors.vrm_temp_c);
+        local.fan_curve_has_cpu = sr.has_cpu_temp;
+        local.fan_curve_source = sr.source_label;
+
+        const bool use_custom = local.bios_ready && local.fan_curve_active && local.caps.fan_table.valid();
+        const bool use_profile = !use_custom && should_run_profile_auto_fans(current_profile);
+        const bool was_profile = local.profile_fan_active;
+        local.profile_fan_active = use_profile;
+
+        if (!use_custom && !use_profile) {
+            if (was_profile && local.bios_ready && !local.max_fan_on &&
+                !local.manual_fan_active && !local.clean_creek_running) {
+                OmenHardware hw(bios);
+                std::wstring err;
+                hw.SetFanAuto(current_profile, local.caps.design.thermal_policy_version, err);
+                curve_ctrl.Reset();
+                sw_fan_ctrl.Reset();
+                curve_last_lvls.clear();
+                local.fan_idle_mode = false;
+                local.fan_target_rpm = 0;
+            }
+            return;
+        }
+
+        std::vector<uint8_t> lvls;
+        if (use_custom) {
+            uint8_t target_pct = curve_ctrl.UpdateSensors(
+                curve_points,
+                local.tel.cpu_temp_c,
+                local.tel.nv.available ? local.tel.nv.temp_c : -1,
+                active_ir);
+            local.fan_curve_temp_c = curve_ctrl.SmoothedTempC();
+            local.fan_curve_target_pct = target_pct;
+            local.fan_idle_mode = (target_pct == 0);
+            local.fan_driver_sensor = L"Custom";
+            lvls = (target_pct == 0) ? FanLevelsForCpuRpm(local.caps.fan_table, 0)
+                                     : FanLevelsForPercent(local.caps.fan_table, target_pct);
+            local.fan_target_rpm = lvls.empty() ? 0u : static_cast<uint32_t>(lvls[0]) * 100u;
+        } else {
+            SwFanDecision dec = sw_fan_ctrl.Update(
+                current_profile,
+                local.caps.fan_table,
+                local.tel.cpu_temp_c,
+                local.tel.nv.available ? local.tel.nv.temp_c : -1,
+                active_ir,
+                force_write);
+            local.fan_curve_temp_c = dec.ewma_cpu_c;
+            local.fan_curve_target_pct = dec.target_pct;
+            local.fan_target_rpm = static_cast<uint32_t>(dec.target_cpu_level) * 100u;
+            local.fan_idle_mode = dec.idle_mode;
+            local.fan_driver_sensor = dec.driver_sensor ? dec.driver_sensor : L"CPU";
+            lvls = FanLevelsForCpuRpm(local.caps.fan_table, dec.target_cpu_level);
+        }
+
+        if (!lvls.empty() && (force_write || lvls != curve_last_lvls || clock::now() >= next_fan_keepalive)) {
+            OmenHardware hw(bios);
+            std::wstring err;
+            bool ok = false;
+            if (local.caps.desktop_sw_fan_supported) {
+                std::vector<uint8_t> dt_lvls(7, 0xFFu);
+                uint8_t pct = local.fan_curve_target_pct;
+                for (size_t i = 0; i < local.caps.fan_roles.size() && i < 7; ++i) {
+                    if (local.caps.fan_roles[i] != FanRole::Unsupported &&
+                        local.caps.fan_roles[i] != FanRole::Pump) {
+                        dt_lvls[i] = pct;
+                    }
+                }
+                ok = hw.SetDesktopFanLevels(dt_lvls, err);
+            } else {
+                ok = hw.SetFanLevels(lvls, err);
+            }
+            if (ok) {
+                curve_last_lvls = lvls;
+                next_fan_keepalive = clock::now() + std::chrono::seconds(25);
+            }
+        }
+    };
+
+    auto step_power_governor = [&](bool force_ir) {
+        if (!local.bios_ready) {
+            local.gov_active = false;
+            return;
+        }
+        int active_ir = local.caps.design.use_board_sensor_as_ir
+                            ? local.bios_sensors.ambient_temp_c
+                            : local.bios_sensors.ir_temp_c;
+        AdaptivePowerInputs in{};
+        in.profile = current_profile;
+        in.on_ac_power = local.tel.on_ac_power;
+        in.low_wattage_adapter = local.power_diag.low_wattage_adapter;
+        in.max_fan_on = local.max_fan_on;
+        in.manual_pl_override = manual_pl_override;
+        in.manual_pl1_watts = manual_pl1_watts;
+        in.shipping_adapter_watts = local.caps.design.shipping_adapter_watts;
+        in.live_adapter_watts = local.power_diag.has_adapter ? local.power_diag.adapter_watts : 0;
+        in.two_byte_pl_supported = local.caps.design.two_byte_power_limit_supported;
+        in.default_concurrent_tdp = local.caps.design.default_concurrent_tdp;
+        in.is_intel = IsIntelCpuName(local.sys_info.cpu_name);
+        in.default_pl4_watts = local.caps.design.default_pl4_watts;
+        in.cpu_temp_c = local.tel.cpu_temp_c;
+        in.gpu_temp_c = local.tel.nv.available ? local.tel.nv.temp_c : -1;
+        in.gpu_util_pct = local.tel.nv.available ? local.tel.nv.gpu_util_pct : -1;
+        in.gpu_power_watts = local.tel.nv.available ? local.tel.nv.power_watts : -1.0;
+        in.ir_temp_c = active_ir;
+        in.pch_temp_c = local.bios_sensors.pch_temp_c;
+        in.vrm_temp_c = local.bios_sensors.vrm_temp_c;
+        in.battery_pct = local.tel.battery_pct;
+        in.bios_throttling = local.power_diag.has_throttling && local.power_diag.thermal_throttling;
+
+        AdaptivePowerActions act = power_gov.Step(adaptive_cfg, in, force_ir);
+        local.gov_active = adaptive_cfg.enabled && local.tel.on_ac_power &&
+                           (current_profile == ThermalProfile::Balanced ||
+                            current_profile == ThermalProfile::Performance ||
+                            current_profile == ThermalProfile::Unleashed);
+        local.gov_active_pl1 = act.active_pl1_watts;
+        local.gov_clip_reason = act.clip_reason;
+
+        OmenHardware hw(bios);
+        std::wstring perr;
+        if (act.write_pl1) {
+            hw.SetCpuPowerLimits(act.pl1_watts, act.pl2_watts,
+                                 local.caps.design.two_byte_power_limit_supported, perr,
+                                 in.is_intel);
+        }
+        if (act.write_gpu_power && local.caps.gpu_power_supported) {
+            if (hw.SetGpuPower(act.gpu_power, perr)) {
+                local.gpu_power = act.gpu_power;
+                if (act.reassert_tpp_watts > 0) {
+                    hw.SetConcurrentTdp(act.reassert_tpp_watts, perr);
+                }
+            }
+        }
+        if (act.write_pl4) {
+            hw.SetCpuPl4(act.pl4_watts, local.caps.design.two_byte_power_limit_supported, perr);
+        }
+    };
+
     auto apply_profile = [&](ThermalProfile prof, bool do_win_sync) {
         if (!local.bios_ready) {
             local.status_msg = L"Run as Administrator to change BIOS thermal profile.";
@@ -657,28 +914,74 @@ void HardwareWorkerMain(AppState* st) {
         OmenHardware hw(bios);
         std::wstring err;
         ThermalPolicyVersion ver = local.caps.design.thermal_policy_version;
-        bool bios_fan_ctrl = (!local.manual_fan_active && !local.fan_curve_active);
-        if (!hw.SetThermalProfile(prof, ver, bios_fan_ctrl, err)) {
+        const bool sw_fan_mode = local.manual_fan_active || local.fan_curve_active ||
+                                 should_run_profile_auto_fans(prof);
+        if (sw_fan_mode && local.max_fan_on) {
+            std::wstring merr;
+            hw.SetMaxFan(false, merr);
+            local.max_fan_on = false;
+        }
+        if (!hw.SetThermalProfile(prof, ver, !sw_fan_mode, err)) {
             local.status_msg = L"Thermal mode failed: " + err;
             return;
         }
         current_profile = prof;
+        manual_pl_override = false;
 
+        // 1. Update GPU cTGP / Dynamic Boost (PPAB) / GPS=87 on every profile switch
+        //    (matches HP AdaptivePowerControlV1.UpdateTgpPpab).
         if (local.caps.gpu_power_supported) {
+            GpuPowerState gp = GpuPowerForProfile(prof);
             std::wstring gerr;
-            if (prof == ThermalProfile::Unleashed) {
-                GpuPowerState max_gp{true, true, 1, 0};
-                if (hw.SetGpuPower(max_gp, gerr)) local.gpu_power = max_gp;
-            } else if (prof == ThermalProfile::Eco) {
-                GpuPowerState min_gp{false, false, 5, 0};
-                if (hw.SetGpuPower(min_gp, gerr)) local.gpu_power = min_gp;
-            }
+            if (hw.SetGpuPower(gp, gerr)) local.gpu_power = gp;
         }
+
+        // 2. Apply per-profile CPU PL1/PL2 & Concurrent TDP (TPP) via BIOS WMI
+        //    (matches HP AdaptivePowerControlV1.ProcessModeChange + SetConcurrentTdp).
+        {
+            ProfilePowerTarget pt = ProfilePowerDefaults(
+                prof, local.caps.design.shipping_adapter_watts,
+                local.caps.design.two_byte_power_limit_supported,
+                local.caps.design.default_concurrent_tdp);
+            std::wstring perr;
+            hw.SetCpuPowerLimits(pt.pl1_watts, pt.pl2_watts,
+                                 local.caps.design.two_byte_power_limit_supported, perr,
+                                 IsIntelCpuName(local.sys_info.cpu_name));
+            if (pt.concurrent_tdp > 0) {
+                hw.SetConcurrentTdp(pt.concurrent_tdp, perr);
+            }
+            power_gov.Reset(prof, pt.pl1_watts, pt.pl2_watts, local.gpu_power);
+            local.gov_active = adaptive_cfg.enabled && local.tel.on_ac_power &&
+                               (prof == ThermalProfile::Balanced ||
+                                prof == ThermalProfile::Performance ||
+                                prof == ThermalProfile::Unleashed);
+            local.gov_active_pl1 = pt.pl1_watts;
+            local.gov_clip_reason = PowerClipReason::None;
+        }
+
+        // 3. Immediately update fan speeds for the new profile so Unleashed/Balanced react right away.
+        curve_ctrl.Reset();
+        sw_fan_ctrl.Reset();
+        curve_last_lvls.clear();
+        if (local.manual_fan_active && !manual_fan_levels.empty()) {
+            std::wstring ferr;
+            hw.SetFanLevels(manual_fan_levels, ferr);
+            next_fan_keepalive = clock::now() + std::chrono::seconds(25);
+        } else if (local.fan_curve_active || should_run_profile_auto_fans(prof)) {
+            step_fan_curve(true);
+        } else if (!local.max_fan_on && !local.clean_creek_running) {
+            local.profile_fan_active = false;
+            std::wstring ferr;
+            hw.SetFanLevels({0, 0}, ferr);
+        }
+
+        // 4. Optional NVIDIA Eco 60 FPS Cap (matches HP Entry.SetNvidiaMaxFrameRate).
+        sync_eco_fps_cap(prof);
 
         std::wstring msg = L"Performance profile: " + std::wstring(ThermalProfileName(prof));
         if (do_win_sync) {
             WinPowerOverlay ov = WinPowerOverlay::Balanced;
-            if (prof == ThermalProfile::Eco || prof == ThermalProfile::Cool) {
+            if (prof == ThermalProfile::Eco || prof == ThermalProfile::Cool || prof == ThermalProfile::Quiet) {
                 ov = WinPowerOverlay::BestEfficiency;
             } else if (prof == ThermalProfile::Performance || prof == ThermalProfile::Unleashed) {
                 ov = WinPowerOverlay::BestPerformance;
@@ -760,7 +1063,7 @@ void HardwareWorkerMain(AppState* st) {
 
         if (local.bios_ready) {
             OmenHardware hw(bios);
-            hw.ProbeCapabilities(local.caps, local.sys_info.baseboard_product);
+            hw.ProbeCapabilities(local.caps, local.sys_info.baseboard_product, local.sys_info.is_desktop);
 
             // Crash recovery: if a prior CleanCreek reverse-fan cycle was interrupted, clear it immediately.
             if (is_initial && GetCleanCreekDirtyFlag()) {
@@ -779,7 +1082,7 @@ void HardwareWorkerMain(AppState* st) {
             if (anim_cfg.effect == RgbEffect::Static && (!is_initial || !st->config_loaded)) {
                 hw.GetFourZoneColors(local.zone_colors, err);
             }
-            hw.GetFanSpeeds(local.fan_rpms, err);
+            hw.GetFanSpeeds(local.fan_rpms, err, local.caps.fan_count);
             local.bios_sensors = hw.GetBiosSensors();
             local.power_diag = hw.GetPowerDiagnostics();
         }
@@ -798,9 +1101,6 @@ void HardwareWorkerMain(AppState* st) {
         }
 
         if (is_initial && st->config_loaded) {
-            if (st->start_in_tray && local.bios_ready) {
-                apply_profile(st->cfg.thermal_profile, st->cfg.sync_win_power);
-            }
             if (st->cfg.fan_curve_enabled && local.bios_ready && local.caps.fan_table.valid()) {
                 local.fan_curve_active = true;
                 local.max_fan_on = false;
@@ -808,8 +1108,16 @@ void HardwareWorkerMain(AppState* st) {
                 curve_ctrl.Reset();
                 curve_last_lvls.clear();
             }
+            if (local.bios_ready && (st->start_in_tray || local.fan_curve_active || should_run_profile_auto_fans(current_profile))) {
+                apply_profile(st->cfg.thermal_profile, st->start_in_tray ? st->cfg.sync_win_power : false);
+            }
             if (st->cfg.rgb_effect != RgbEffect::Static) {
                 start_anim(st->cfg.rgb_effect);
+            }
+            // Crash recovery: restore prior NVIDIA Max Frame Rate if app exited unexpectedly in Eco cap mode.
+            if (gpu_tuning.eco_fps_cap_active &&
+                (!gpu_tuning.eco_fps_cap_enabled || current_profile != ThermalProfile::Eco)) {
+                sync_eco_fps_cap(current_profile);
             }
         }
 
@@ -836,14 +1144,6 @@ void HardwareWorkerMain(AppState* st) {
     // Initial asynchronous discovery (never stalls window creation!)
     do_full_refresh(true);
 
-    using clock = std::chrono::steady_clock;
-    auto next_telemetry = clock::now() + std::chrono::milliseconds(2000);
-    auto next_fan_keepalive = clock::now() + std::chrono::seconds(25);
-    auto next_game_scan = clock::now() + std::chrono::milliseconds(1500);
-    auto next_anim = clock::now();
-    clock::time_point clean_creek_end{};
-    clock::time_point next_cc_tick{};
-
     auto stop_clean_creek = [&](const std::wstring& msg) {
         if (!local.clean_creek_running) return;
         local.clean_creek_running = false;
@@ -856,34 +1156,6 @@ void HardwareWorkerMain(AppState* st) {
         }
         SetCleanCreekDirtyFlag(false);
         local.status_msg = msg;
-    };
-
-    auto step_fan_curve = [&](bool force_write) {
-        auto sr = ResolveFanCurveSensor(
-            local.tel.cpu_temp_c,
-            local.tel.nv.available ? local.tel.nv.temp_c : -1,
-            local.bios_sensors.ir_temp_c,
-            local.bios_sensors.pch_temp_c,
-            local.bios_sensors.vrm_temp_c);
-        local.fan_curve_has_cpu = sr.has_cpu_temp;
-        local.fan_curve_source = sr.source_label;
-
-        if (!local.bios_ready || !local.fan_curve_active || !local.caps.fan_table.valid()) return;
-        int eff_t = (sr.temp_c > 0) ? sr.temp_c : std::clamp(local.last_temp_c, 35, 95);
-
-        uint8_t target_pct = curve_ctrl.Update(curve_points, eff_t);
-        local.fan_curve_temp_c = eff_t;
-        local.fan_curve_target_pct = target_pct;
-
-        auto lvls = FanLevelsForPercent(local.caps.fan_table, target_pct);
-        if (!lvls.empty() && (force_write || lvls != curve_last_lvls || clock::now() >= next_fan_keepalive)) {
-            OmenHardware hw(bios);
-            std::wstring err;
-            if (hw.SetFanLevels(lvls, err)) {
-                curve_last_lvls = lvls;
-                next_fan_keepalive = clock::now() + std::chrono::seconds(25);
-            }
-        }
     };
 
     auto run_automation = [&](bool force_game_scan) {
@@ -925,7 +1197,7 @@ void HardwareWorkerMain(AppState* st) {
         return acted;
     };
 
-    if (local.fan_curve_active) {
+    if (local.fan_curve_active || should_run_profile_auto_fans(current_profile)) {
         step_fan_curve(true);
         publish(true);
     }
@@ -940,8 +1212,12 @@ void HardwareWorkerMain(AppState* st) {
                 if (anim_cfg.effect != RgbEffect::Static && next_anim < wake_at) {
                     wake_at = next_anim;
                 }
-                if ((local.manual_fan_active || local.fan_curve_active) && next_fan_keepalive < wake_at) {
+                if ((local.manual_fan_active || local.fan_curve_active || local.profile_fan_active) &&
+                    next_fan_keepalive < wake_at) {
                     wake_at = next_fan_keepalive;
+                }
+                if (local.bios_ready && next_heartbeat < wake_at) {
+                    wake_at = next_heartbeat;
                 }
                 if (local.clean_creek_running && next_cc_tick < wake_at) {
                     wake_at = next_cc_tick;
@@ -987,11 +1263,18 @@ void HardwareWorkerMain(AppState* st) {
                     if (local.bios_ready) {
                         OmenHardware hw(bios);
                         local.fan_curve_active = false;
+                        local.max_fan_on = false;
+                        local.manual_fan_active = false;
                         curve_ctrl.Reset();
+                        sw_fan_ctrl.Reset();
                         curve_last_lvls.clear();
-                        if (hw.SetFanAuto(current_profile, local.caps.design.thermal_policy_version, err)) {
-                            local.max_fan_on = false;
-                            local.manual_fan_active = false;
+                        if (should_run_profile_auto_fans(current_profile)) {
+                            hw.EnterSoftwareFanControl(current_profile, local.caps.design.thermal_policy_version, err);
+                            step_fan_curve(true);
+                            local.status_msg = L"Fans set to Profile Auto (" +
+                                               std::wstring(ThermalProfileName(current_profile)) + L" curve).";
+                        } else if (hw.SetFanAuto(current_profile, local.caps.design.thermal_policy_version, err)) {
+                            local.profile_fan_active = false;
                             local.status_msg = L"Fans restored to BIOS Auto curve.";
                         } else {
                             local.status_msg = L"Fan Auto failed: " + err;
@@ -1006,12 +1289,20 @@ void HardwareWorkerMain(AppState* st) {
                         bool target = !local.max_fan_on;
                         if (target) {
                             local.fan_curve_active = false;
+                            local.profile_fan_active = false;
                             curve_ctrl.Reset();
+                            sw_fan_ctrl.Reset();
                             curve_last_lvls.clear();
                         }
                         if (hw.SetMaxFan(target, err)) {
                             local.max_fan_on = target;
-                            if (target) local.manual_fan_active = false;
+                            if (target) {
+                                local.manual_fan_active = false;
+                            } else if (should_run_profile_auto_fans(current_profile)) {
+                                hw.EnterSoftwareFanControl(current_profile, local.caps.design.thermal_policy_version, err);
+                                sw_fan_ctrl.Reset();
+                                step_fan_curve(true);
+                            }
                             local.status_msg = target ? L"Max Fan mode enabled." : L"Max Fan mode disabled.";
                         } else {
                             local.status_msg = L"Max Fan failed: " + err;
@@ -1021,12 +1312,36 @@ void HardwareWorkerMain(AppState* st) {
                     break;
 
                 case HwCmdKind::SetManualFan:
-                    if (local.bios_ready && local.caps.fan_table.valid()) {
+                    if (local.bios_ready && (local.caps.fan_table.valid() || local.caps.desktop_sw_fan_supported)) {
                         local.fan_curve_active = false;
+                        local.profile_fan_active = false;
                         curve_ctrl.Reset();
+                        sw_fan_ctrl.Reset();
                         curve_last_lvls.clear();
                         local.manual_fan_pct = std::clamp<uint8_t>(cmd.value, 0, 100);
                         OmenHardware hw(bios);
+                        if (local.caps.desktop_sw_fan_supported) {
+                            std::vector<uint8_t> dt_lvls(7, 0xFFu);
+                            for (size_t i = 0; i < local.caps.fan_roles.size() && i < 7; ++i) {
+                                if (local.caps.fan_roles[i] != FanRole::Unsupported &&
+                                    local.caps.fan_roles[i] != FanRole::Pump) {
+                                    dt_lvls[i] = local.manual_fan_pct;
+                                }
+                            }
+                            if (hw.SetDesktopFanLevels(dt_lvls, err)) {
+                                local.max_fan_on = false;
+                                local.manual_fan_active = true;
+                                manual_fan_levels = dt_lvls;
+                                next_fan_keepalive = clock::now() + std::chrono::seconds(25);
+                                local.status_msg = L"Desktop fans set to " +
+                                                   std::to_wstring(local.manual_fan_pct) + L"% (0x20008/0x32).";
+                            } else if (!err.empty()) {
+                                local.status_msg = L"Desktop fan write failed: " + err;
+                            }
+                            dirty_snap = true;
+                            break;
+                        }
+                        hw.EnterSoftwareFanControl(current_profile, local.caps.design.thermal_policy_version, err);
                         auto lvls = FanLevelsForPercent(local.caps.fan_table, local.manual_fan_pct);
                         if (!lvls.empty() && hw.SetFanLevels(lvls, err)) {
                             local.max_fan_on = false;
@@ -1051,11 +1366,13 @@ void HardwareWorkerMain(AppState* st) {
                     if (cmd.flag) {
                         if (local.bios_ready && local.caps.fan_table.valid()) {
                             OmenHardware hw(bios);
-                            if (local.max_fan_on) hw.SetMaxFan(false, err);
+                            hw.EnterSoftwareFanControl(current_profile, local.caps.design.thermal_policy_version, err);
                             local.max_fan_on = false;
                             local.manual_fan_active = false;
+                            local.profile_fan_active = false;
                             local.fan_curve_active = true;
                             curve_ctrl.Reset();
+                            sw_fan_ctrl.Reset();
                             curve_last_lvls.clear();
                             local.bios_sensors = hw.GetBiosSensors();
                             step_fan_curve(true);
@@ -1071,12 +1388,22 @@ void HardwareWorkerMain(AppState* st) {
                     } else {
                         local.fan_curve_active = false;
                         curve_ctrl.Reset();
+                        sw_fan_ctrl.Reset();
                         curve_last_lvls.clear();
                         if (local.bios_ready) {
-                            OmenHardware hw(bios);
-                            hw.SetFanAuto(current_profile, local.caps.design.thermal_policy_version, err);
+                            if (should_run_profile_auto_fans(current_profile)) {
+                                OmenHardware hw(bios);
+                                hw.EnterSoftwareFanControl(current_profile, local.caps.design.thermal_policy_version, err);
+                                step_fan_curve(true);
+                                local.status_msg = L"Custom Fan Curve disabled (Profile Auto active).";
+                            } else {
+                                OmenHardware hw(bios);
+                                hw.SetFanAuto(current_profile, local.caps.design.thermal_policy_version, err);
+                                local.status_msg = L"Custom Fan Curve disabled (BIOS Auto restored).";
+                            }
+                        } else {
+                            local.status_msg = L"Custom Fan Curve disabled.";
                         }
-                        local.status_msg = L"Custom Fan Curve disabled (BIOS Auto restored).";
                     }
                     dirty_snap = true;
                     break;
@@ -1100,7 +1427,9 @@ void HardwareWorkerMain(AppState* st) {
                 case HwCmdKind::PowerSourceChanged:
                     local.tel = PollSystemTelemetry(cpu_sampler, nvml, &acpi_thermal);
                     QueryPrimaryDisplayMode(local.disp_info);
-                    if (run_automation(false)) dirty_snap = true;
+                    if (!run_automation(false)) {
+                        step_fan_curve(true);
+                    }
                     dirty_snap = true;
                     break;
 
@@ -1110,21 +1439,21 @@ void HardwareWorkerMain(AppState* st) {
                     QueryPrimaryDisplayMode(local.disp_info);
                     has_last_hw_frame = false;
                     curve_last_lvls.clear();
+                    sw_fan_ctrl.Reset();
                     if (local.bios_ready) {
                         OmenHardware hw(bios);
+                        // Matches HP Entry.PowerEvent "Heartbeat Extra - Resume" (0x20008 / 0x10).
+                        if (hw.SendHeartbeat(local.power_diag.ocp_active, local.power_diag.otp_active, err)) {
+                            local.power_diag.has_protection = true;
+                        }
+                        next_heartbeat = clock::now() + std::chrono::seconds(30);
                         if (anim_cfg.effect == RgbEffect::Static && local.caps.wmi_rgb_zone_count > 0) {
                             hw.WriteFourZoneColorsCached(cached_rgb_buf, local.zone_colors, err);
                             if (local.caps.wmi_backlight_supported) {
                                 hw.SetBacklight(local.backlight.enabled, local.backlight.brightness, err);
                             }
                         }
-                        if (local.fan_curve_active) {
-                            curve_ctrl.Reset();
-                            step_fan_curve(true);
-                        } else if (local.manual_fan_active && !manual_fan_levels.empty()) {
-                            hw.SetFanLevels(manual_fan_levels, err);
-                            next_fan_keepalive = clock::now() + std::chrono::seconds(25);
-                        }
+                        apply_profile(current_profile, false);
                     }
                     run_automation(true);
                     dirty_snap = true;
@@ -1152,11 +1481,17 @@ void HardwareWorkerMain(AppState* st) {
                         OmenHardware hw(bios);
                         bool use2b = local.caps.design.two_byte_power_limit_supported;
                         std::wstring e1, e2, e3;
-                        bool ok1 = hw.SetCpuPowerLimits(lim.pl1_watts, lim.pl2_watts, use2b, e1);
+                        bool ok1 = hw.SetCpuPowerLimits(
+                            lim.pl1_watts, lim.pl2_watts, use2b, e1,
+                            IsIntelCpuName(local.sys_info.cpu_name));
                         bool ok2 = hw.SetCpuPl4(lim.pl4_watts, use2b, e2);
                         bool ok3 = hw.SetCpuIccMax(lim.icc_max_amps, e3);
                         local.power_diag = hw.GetPowerDiagnostics();
                         if (ok1 || ok2 || ok3) {
+                            manual_pl_override = true;
+                            manual_pl1_watts = lim.pl1_watts;
+                            power_gov.NotifyManualPowerLimits(lim.pl1_watts, lim.pl2_watts);
+                            local.gov_active_pl1 = lim.pl1_watts;
                             wchar_t buf[128];
                             swprintf_s(buf, L"Applied BIOS power limits: PL1 %uW, PL2 %uW, PL4 %uW, IccMax %uA.",
                                        lim.pl1_watts, lim.pl2_watts, lim.pl4_watts, lim.icc_max_amps);
@@ -1170,6 +1505,7 @@ void HardwareWorkerMain(AppState* st) {
 
                 case HwCmdKind::ResetBiosPowerLimits:
                     if (local.bios_ready) {
+                        manual_pl_override = false;
                         apply_profile(current_profile, sync_win_power);
                         OmenHardware hw(bios);
                         local.power_diag = hw.GetPowerDiagnostics();
@@ -1178,6 +1514,96 @@ void HardwareWorkerMain(AppState* st) {
                         dirty_snap = true;
                     }
                     break;
+
+                case HwCmdKind::UpdateAdaptivePowerConfig:
+                    adaptive_cfg = cmd.adaptive_power;
+                    step_power_governor(true);
+                    local.status_msg = adaptive_cfg.enabled
+                                           ? (L"Adaptive Power Governor enabled (Surface " +
+                                              std::to_wstring(adaptive_cfg.unleashed_surface_temp_c) +
+                                              L"\u00B0C, Battery Drain " +
+                                              std::to_wstring(adaptive_cfg.max_battery_drain_pct) + L"%).")
+                                           : L"Adaptive Power Governor disabled (static profile limits).";
+                    dirty_snap = true;
+                    break;
+
+                case HwCmdKind::SetLoadLine:
+                    if (local.bios_ready && local.caps.load_line_supported) {
+                        OmenHardware hw(bios);
+                        if (hw.SetLoadLine(cmd.value, local.caps.design.load_line_levels, err)) {
+                            local.caps.current_load_line = cmd.value;
+                            local.status_msg = L"BIOS CPU Load-Line Calibration set to Level " +
+                                               std::to_wstring(cmd.value) + L" / " +
+                                               std::to_wstring(local.caps.design.load_line_levels) + L".";
+                        } else {
+                            local.status_msg = L"Load-Line update failed: " + err;
+                        }
+                        dirty_snap = true;
+                    }
+                    break;
+
+                case HwCmdKind::RefreshNvApi: {
+                    // Never wake a Hybrid/Optimus dGPU that is sleeping in D3.
+                    if (local.tel.nv.sleeping && !local.tel.nv.available) {
+                        local.nvapi_queried = true;
+                        dirty_snap = true;
+                        break;
+                    }
+                    uint32_t fps = 0;
+                    std::wstring nerr;
+                    local.nvapi_fps_ok = nvapi.GetMaxFrameRate(fps, nerr);
+                    if (local.nvapi_fps_ok) local.nvapi_max_fps = fps;
+                    NvGpuClockInfo ci{};
+                    if (nvapi.GetClockOffsets(ci, nerr)) {
+                        local.nvapi_clocks = ci;
+                    }
+                    local.nvapi_queried = true;
+                    dirty_snap = true;
+                    break;
+                }
+
+                case HwCmdKind::ToggleEcoFpsCap: {
+                    gpu_tuning.eco_fps_cap_enabled = cmd.flag;
+                    sync_eco_fps_cap(current_profile);
+                    if (gpu_tuning.eco_fps_cap_enabled) {
+                        local.status_msg = (current_profile == ThermalProfile::Eco)
+                                               ? L"Eco 60 FPS Cap active via NVIDIA DRS (restores when leaving Eco)."
+                                               : L"Eco 60 FPS Cap armed (engages automatically in Eco mode).";
+                    } else {
+                        local.status_msg = L"Eco 60 FPS Cap disabled (NVIDIA Max Frame Rate restored).";
+                    }
+                    dirty_snap = true;
+                    break;
+                }
+
+                case HwCmdKind::ApplyGpuClocks: {
+                    int core = cmd.int_a;
+                    int mem = cmd.int_b;
+                    SanitizeGpuClockOffsets(core, mem, -200, 250, -500, 1000);
+                    if (nvapi.SetClockOffsets(core, mem, err)) {
+                        NvGpuClockInfo after{};
+                        std::wstring qerr;
+                        if (nvapi.GetClockOffsets(after, qerr)) {
+                            local.nvapi_clocks = after;
+                        } else {
+                            local.nvapi_clocks.available = true;
+                            local.nvapi_clocks.editable = true;
+                            local.nvapi_clocks.core_offset_mhz = core;
+                            local.nvapi_clocks.mem_offset_mhz = mem;
+                        }
+                        local.nvapi_queried = true;
+                        gpu_tuning.core_offset_mhz = local.nvapi_clocks.core_offset_mhz;
+                        gpu_tuning.mem_offset_mhz = local.nvapi_clocks.mem_offset_mhz;
+                        wchar_t buf[128];
+                        swprintf_s(buf, L"NVIDIA GPU P0 clocks applied: Core %+d MHz, Mem %+d MHz.",
+                                   local.nvapi_clocks.core_offset_mhz, local.nvapi_clocks.mem_offset_mhz);
+                        local.status_msg = buf;
+                    } else {
+                        local.status_msg = L"GPU clock offset failed: " + err;
+                    }
+                    dirty_snap = true;
+                    break;
+                }
 
                 case HwCmdKind::StartCleanCreek:
                     if (local.bios_ready && !local.clean_creek_running) {
@@ -1282,6 +1708,21 @@ void HardwareWorkerMain(AppState* st) {
                         OmenHardware hw(bios);
                         if (hw.SetGpuPower(cmd.gpu_power, err)) {
                             local.gpu_power = cmd.gpu_power;
+                            power_gov.NotifyExternalGpuPower(cmd.gpu_power);
+                            // Matches HP PowerControlBase.SetTgpPpabAsync / SetGpuStatus:
+                            // BIOS clears concurrent TDP on 0x20008/0x22, so re-apply TPP immediately.
+                            if (local.tel.on_ac_power &&
+                                (current_profile == ThermalProfile::Performance ||
+                                 current_profile == ThermalProfile::Unleashed)) {
+                                ProfilePowerTarget pt = ProfilePowerDefaults(
+                                    current_profile, local.caps.design.shipping_adapter_watts,
+                                    local.caps.design.two_byte_power_limit_supported,
+                                    local.caps.design.default_concurrent_tdp);
+                                std::wstring terr;
+                                if (pt.concurrent_tdp > 0) {
+                                    hw.SetConcurrentTdp(pt.concurrent_tdp, terr);
+                                }
+                            }
                             local.status_msg = L"GPU power budget set to " + cmd.text + L".";
                         } else {
                             local.status_msg = L"GPU power failed: " + err;
@@ -1484,14 +1925,18 @@ void HardwareWorkerMain(AppState* st) {
                 OmenHardware hw(bios);
                 std::wstring err;
                 if ((vis && (pg == 0 || pg == 1)) || hud_on) {
-                    hw.GetFanSpeeds(local.fan_rpms, err);
+                    hw.GetFanSpeeds(local.fan_rpms, err, local.caps.fan_count);
                 }
                 bool need_bios_sensors =
                     (vis && pg == 1) ||
                     local.fan_curve_active ||
+                    local.profile_fan_active ||
                     (!local.tel.nv.available && local.tel.cpu_temp_c < 0 && anim_cfg.effect == RgbEffect::ThermalVitals);
-                if (need_bios_sensors) {
+                bool bg_gov_sensor_due =
+                    adaptive_cfg.enabled && local.tel.on_ac_power && now >= next_bg_bios_sensors;
+                if (need_bios_sensors || bg_gov_sensor_due) {
                     local.bios_sensors = hw.GetBiosSensors();
+                    next_bg_bios_sensors = now + std::chrono::seconds(30);
                 }
                 if (vis && pg == 1) {
                     local.power_diag = hw.GetPowerDiagnostics();
@@ -1510,9 +1955,10 @@ void HardwareWorkerMain(AppState* st) {
                 if (sr.temp_c > 0) local.last_temp_c = sr.temp_c;
             }
 
-            if (local.fan_curve_active) {
+            if (local.fan_curve_active || local.profile_fan_active || should_run_profile_auto_fans(current_profile)) {
                 step_fan_curve(false);
             }
+            step_power_governor(false);
             run_automation(false);
 
             dirty_snap = true;
@@ -1547,8 +1993,22 @@ void HardwareWorkerMain(AppState* st) {
             !manual_fan_levels.empty() && now >= next_fan_keepalive) {
             OmenHardware hw(bios);
             std::wstring err;
-            hw.SetFanLevels(manual_fan_levels, err);
+            if (local.caps.desktop_sw_fan_supported) {
+                hw.SetDesktopFanLevels(manual_fan_levels, err);
+            } else {
+                hw.SetFanLevels(manual_fan_levels, err);
+            }
             next_fan_keepalive = now + std::chrono::seconds(25);
+        }
+
+        // 6. 30-second HP EC watchdog heartbeat (0x20008 / 0x10, matches PowerControlBase.RunHeartbeatLoop)
+        if (local.bios_ready && now >= next_heartbeat) {
+            OmenHardware hw(bios);
+            std::wstring err;
+            if (hw.SendHeartbeat(local.power_diag.ocp_active, local.power_diag.otp_active, err)) {
+                local.power_diag.has_protection = true;
+            }
+            next_heartbeat = now + std::chrono::seconds(30);
         }
 
         if (dirty_snap) {
@@ -1556,10 +2016,19 @@ void HardwareWorkerMain(AppState* st) {
         }
     }
 
-    // Safely stop CleanCreek or hand fan control back to BIOS Auto when BadOmen shuts down cleanly.
+    // Safely restore Eco 60 FPS cap, CleanCreek, or BIOS Auto fans when BadOmen shuts down cleanly.
+    if (gpu_tuning.eco_fps_cap_active) {
+        std::wstring nerr;
+        uint32_t restore = IsValidMaxFrameRate(gpu_tuning.saved_pre_eco_fps)
+                               ? gpu_tuning.saved_pre_eco_fps : 0u;
+        if (nvapi.SetMaxFrameRate(restore, nerr)) {
+            gpu_tuning.eco_fps_cap_active = false;
+            persist_eco_fps_state();
+        }
+    }
     if (local.clean_creek_running) {
         stop_clean_creek(L"CleanCreek stopped on exit.");
-    } else if (local.bios_ready && (local.fan_curve_active || local.manual_fan_active)) {
+    } else if (local.bios_ready && (local.fan_curve_active || local.manual_fan_active || local.profile_fan_active)) {
         OmenHardware hw(bios);
         std::wstring err;
         hw.SetFanAuto(current_profile, local.caps.design.thermal_policy_version, err);
@@ -2421,6 +2890,9 @@ void RenderPageDashboard(AppState& st, float x0, float x1) {
                             std::to_wstring(std::max(0, u.tel.nv.gpu_util_pct)) + L"%";
         c.DrawArcGauge(x0 + col_w * 1.5f, cy, rad, gp, palette::FromRgb(tc),
                        std::to_wstring(u.tel.nv.temp_c) + L"\u00B0C", L"GPU", gsub);
+    } else if (u.tel.nv.sleeping) {
+        c.DrawArcGauge(x0 + col_w * 1.5f, cy, rad, 0.0f, palette::Hex(palette::kGreen),
+                       L"D3", L"GPU", L"Sleeping (0 W)");
     } else if (u.bios_sensors.ir_temp_c > 0) {
         float gp = std::clamp(static_cast<float>(u.bios_sensors.ir_temp_c - 25) / 65.0f, 0.05f, 1.0f);
         RgbColor tc = TemperatureToColor(u.bios_sensors.ir_temp_c);
@@ -2463,7 +2935,12 @@ void RenderPageDashboard(AppState& st, float x0, float x1) {
                                                  ? (L"Fans: Curve " + std::to_wstring(u.fan_curve_target_pct) + L"%")
                                                  : (u.manual_fan_active
                                                         ? (L"Fans: Manual " + std::to_wstring(u.manual_fan_pct) + L"%")
-                                                        : L"Fans: BIOS Auto"));
+                                                        : (u.profile_fan_active
+                                                               ? (u.fan_idle_mode
+                                                                      ? (L"Fans: Auto (" + std::wstring(ThermalProfileName(u.effective_profile)) + L" Idle)")
+                                                                      : (L"Fans: Auto (" + std::wstring(ThermalProfileName(u.effective_profile)) +
+                                                                         L" " + std::to_wstring(u.fan_target_rpm) + L" RPM)"))
+                                                               : L"Fans: BIOS Auto")));
     if (u.auto_game_boost_active && !u.auto_active_game.empty()) {
         fan_badge = L"Game Boost (" + u.auto_active_game + L")  \u2022  " + fan_badge;
     } else if (u.auto_battery_eco_active) {
@@ -2621,7 +3098,7 @@ void RenderPagePerformance(AppState& st, float x0, float x1) {
 
     bool can_table = u.bios_ready && u.caps.fan_table.valid();
     c.DrawButton(ID_FAN_AUTO, MakeRect(x0 + 16.0f, c2.top + 32.0f, x0 + 114.0f, c2.top + 60.0f),
-                 L"BIOS Auto", !u.max_fan_on && !u.manual_fan_active && !u.fan_curve_active,
+                 L"Auto", !u.max_fan_on && !u.manual_fan_active && !u.fan_curve_active,
                  st.hovered_id == ID_FAN_AUTO, u.bios_ready);
     c.DrawButton(ID_FAN_MAX, MakeRect(x0 + 122.0f, c2.top + 32.0f, x0 + 234.0f, c2.top + 60.0f),
                  L"Max Fan", u.max_fan_on,
@@ -2635,9 +3112,21 @@ void RenderPagePerformance(AppState& st, float x0, float x1) {
     std::wstring fmeta;
     uint32_t fmeta_col = palette::kTextMuted;
     if (u.fan_curve_active) {
-        fmeta = L"Curve Active (" + (u.fan_curve_source.empty() ? (std::to_wstring(u.fan_curve_temp_c) + L"\u00B0C") : u.fan_curve_source) +
-                L" -> " + std::to_wstring(u.fan_curve_target_pct) + L"%)";
+        fmeta = L"Custom (" + std::to_wstring(u.fan_curve_temp_c) + L"\u00B0C smooth -> " +
+                std::to_wstring(u.fan_curve_target_pct) + L"%)";
         fmeta_col = u.fan_curve_has_cpu ? palette::kAccentGlow : palette::kAmber;
+    } else if (u.profile_fan_active) {
+        if (u.fan_idle_mode) {
+            fmeta = std::wstring(ThermalProfileName(u.effective_profile)) + L" Auto (Idle 0 RPM)";
+        } else {
+            fmeta = std::wstring(ThermalProfileName(u.effective_profile)) + L" Auto (" +
+                    std::to_wstring(u.fan_target_rpm) + L" RPM";
+            if (!u.fan_driver_sensor.empty()) {
+                fmeta += L" \u2022 " + u.fan_driver_sensor;
+            }
+            fmeta += L")";
+        }
+        fmeta_col = palette::kCyan;
     } else if (!u.fan_curve_source.empty()) {
         fmeta = u.fan_curve_has_cpu
                     ? (L"Source: " + u.fan_curve_source + L" (CPU/GPU/BIOS)")
@@ -2657,7 +3146,7 @@ void RenderPagePerformance(AppState& st, float x0, float x1) {
     // Left 60%: interactive 5-point custom fan curve graph
     float graph_w = std::max(340.0f, (cw - 44.0f) * 0.60f);
     UiRect graph_r = MakeRect(x0 + 16.0f, c2.top + 68.0f, x0 + 16.0f + graph_w, c2.bottom - 10.0f);
-    int live_t = u.fan_curve_active ? u.fan_curve_temp_c : u.last_temp_c;
+    int live_t = (u.fan_curve_active || u.profile_fan_active) ? u.fan_curve_temp_c : u.last_temp_c;
     int live_pct = u.fan_curve_active ? static_cast<int>(u.fan_curve_target_pct) : -1;
     int drag_pt_id = (st.dragging_curve_idx >= 0) ? (ID_CURVE_PT_BASE + st.dragging_curve_idx) : ID_NONE;
     st.curve_plot_rect = c.DrawFanCurveEditor(
@@ -2717,7 +3206,7 @@ void RenderPagePerformance(AppState& st, float x0, float x1) {
     bool can_gp = u.bios_ready && u.caps.gpu_power_supported;
     float gw = (cw - 32.0f - 20.0f) / 3.0f;
     const struct { int id; const wchar_t* title; const wchar_t* sub; bool active; } gcards[3] = {
-        {ID_GPUPWR_MIN, L"Minimum (D5)", L"Base TGP \u2022 quietest GPU", !u.gpu_power.ctgp && !u.gpu_power.ppab},
+        {ID_GPUPWR_MIN, L"Base TGP", L"Base TGP \u2022 quietest GPU", !u.gpu_power.ctgp && !u.gpu_power.ppab},
         {ID_GPUPWR_MED, L"Medium (cTGP)", L"Custom TGP power limit", u.gpu_power.ctgp && !u.gpu_power.ppab},
         {ID_GPUPWR_MAX, L"Maximum (+PPAB)", L"cTGP + NVIDIA Dynamic Boost", u.gpu_power.ctgp && u.gpu_power.ppab},
     };
@@ -2748,6 +3237,9 @@ void RenderPagePerformance(AppState& st, float x0, float x1) {
         std::wstring prow;
         if (u.power_diag.has_adapter) {
             prow += L"AC Adapter: " + std::to_wstring(u.power_diag.adapter_watts) + L"W";
+            if (u.power_diag.low_wattage_adapter) {
+                prow += L" (Low-Wattage)";
+            }
         } else if (u.caps.design.valid && u.caps.design.shipping_adapter_watts > 0) {
             prow += L"PSU Design: " + std::to_wstring(u.caps.design.shipping_adapter_watts) + L"W";
         }
@@ -2763,6 +3255,11 @@ void RenderPagePerformance(AppState& st, float x0, float x1) {
         if (u.power_diag.has_throttling) {
             if (!prow.empty()) prow += L"   \u2022   ";
             prow += std::wstring(L"Thermal Throttle: ") + (u.power_diag.thermal_throttling ? L"YES" : L"No");
+        }
+        if (u.gov_active && u.gov_clip_reason != PowerClipReason::None) {
+            if (!prow.empty()) prow += L"   \u2022   ";
+            prow += std::wstring(L"Governor: ") + PowerClipReasonName(u.gov_clip_reason) +
+                    L" (" + std::to_wstring(u.gov_active_pl1) + L"W)";
         }
         if (prow.empty()) prow = L"Power diagnostics ready.";
 
@@ -3119,6 +3616,12 @@ void RenderPageDevice(AppState& st, float x0, float x1) {
                 gr.detail += L" \u2022 Limit " + std::to_wstring(static_cast<int>(std::round(u.tel.nv.power_limit_watts))) + L" W";
             }
             rows.insert(rows.begin(), std::move(gr));
+        } else if (is_nv && u.tel.nv.sleeping) {
+            gr.dot_hex = palette::kGreen;
+            gr.badge = L"Sleeping (D3) \u2022 0 W";
+            gr.detail = L"Driver " + (u.tel.nv.driver_version.empty() ? ga.driver_version : u.tel.nv.driver_version) +
+                        L" \u2022 Hybrid power saving (idle)";
+            rows.insert(rows.begin(), std::move(gr));
         } else {
             gr.dot_hex = palette::kCyan;
             gr.badge = ga.adapter_ram_mb >= 1024
@@ -3164,7 +3667,13 @@ void RenderPageDevice(AppState& st, float x0, float x1) {
     ram_hdr += std::to_wstring(u.tel.ram_load_pct) + L"% Used (" +
                FormatFloat1(static_cast<double>(u.tel.ram_used_mb) / 1024.0) + L" / " +
                FormatFloat1(static_cast<double>(u.tel.ram_total_mb) / 1024.0) + L" GB)";
-    c.DrawTextStr(ram_hdr, MakeRect(x0 + 140.0f, c3.top + 10.0f, x1 - 16.0f, c3.top + 28.0f),
+    if (u.caps.memory_xmp.valid) {
+        ram_hdr += u.caps.memory_xmp.hp_certified ? L" \u2022 XMP Certified" : L" \u2022 XMP";
+        if (!u.caps.memory_xmp.speeds_mhz.empty()) {
+            ram_hdr += L" (" + std::to_wstring(u.caps.memory_xmp.speeds_mhz.back()) + L" MHz)";
+        }
+    }
+    c.DrawTextStr(ram_hdr, MakeRect(x0 + 130.0f, c3.top + 10.0f, x1 - 16.0f, c3.top + 28.0f),
                   FontRole::SmallBold, palette::Hex(0xA855F7), TextAlign::Trailing);
 
     size_t dimms = std::min<size_t>(u.sys_info.memory_modules.size(), 4);
@@ -3255,7 +3764,8 @@ void RenderPageGpuMux(AppState& st, float x0, float x1) {
     const auto& u = st.ui;
     float cw = x1 - x0;
 
-    UiRect c1 = MakeRect(x0, 62.0f, x1, 268.0f);
+    // Card 1: BIOS GPU Switcher (MUX)
+    UiRect c1 = MakeRect(x0, 62.0f, x1, 236.0f);
     c.DrawCard(c1, L"BIOS GPU SWITCHER (MUX)");
 
     std::wstring cur_gpu = L"Current BIOS: ";
@@ -3273,7 +3783,7 @@ void RenderPageGpuMux(AppState& st, float x0, float x1) {
             gpus_str += u.sys_info.gpus[i];
         }
     }
-    c.DrawTextStr(gpus_str, MakeRect(x0 + 16.0f, c1.top + 34.0f, x1 - 16.0f, c1.top + 54.0f),
+    c.DrawTextStr(gpus_str, MakeRect(x0 + 16.0f, c1.top + 31.0f, x1 - 16.0f, c1.top + 49.0f),
                   FontRole::Small, palette::Hex(palette::kTextMuted));
 
     const struct { int id; GpuMode mode; const wchar_t* title; const wchar_t* sub; } gmodes[4] = {
@@ -3286,38 +3796,120 @@ void RenderPageGpuMux(AppState& st, float x0, float x1) {
     for (int i = 0; i < 4; ++i) {
         bool sup = u.bios_ready && IsGpuModeSupported(u.caps.gpu_support_mask, gmodes[i].mode);
         float gx = x0 + 16.0f + i * (gw + 10.0f);
-        c.DrawModeCard(gmodes[i].id, MakeRect(gx, c1.top + 64.0f, gx + gw, c1.top + 134.0f),
+        c.DrawModeCard(gmodes[i].id, MakeRect(gx, c1.top + 54.0f, gx + gw, c1.top + 116.0f),
                        gmodes[i].title, gmodes[i].sub,
                        st.selected_gpu_mode == gmodes[i].mode,
                        st.hovered_id == gmodes[i].id, sup);
     }
 
     c.DrawTextStr(L"Switching the hardware MUX requires a reboot to take effect.",
-                  MakeRect(x0 + 16.0f, c1.top + 150.0f, x1 - 208.0f, c1.bottom - 14.0f),
+                  MakeRect(x0 + 16.0f, c1.bottom - 42.0f, x1 - 204.0f, c1.bottom - 12.0f),
                   FontRole::Small, palette::Hex(palette::kTextDim));
     bool can_apply_gpu = u.bios_ready && u.caps.gpu_switcher_supported &&
                          st.selected_gpu_mode != GpuMode::Unknown &&
                          st.selected_gpu_mode != u.current_gpu_mode;
-    c.DrawButton(ID_BTN_GPU_APPLY, MakeRect(x1 - 196.0f, c1.top + 152.0f, x1 - 16.0f, c1.bottom - 16.0f),
+    c.DrawButton(ID_BTN_GPU_APPLY, MakeRect(x1 - 192.0f, c1.bottom - 42.0f, x1 - 16.0f, c1.bottom - 14.0f),
                  L"Apply GPU Mode", false, st.hovered_id == ID_BTN_GPU_APPLY,
                  can_apply_gpu, true);
 
-    UiRect c2 = MakeRect(x0, 282.0f, x1, 524.0f);
+    // Card 2: Driverless NVIDIA GPU Tuning & Eco 60 FPS Cap (NVAPI)
+    UiRect cn = MakeRect(x0, 246.0f, x1, 414.0f);
+    c.DrawCard(cn, L"NVIDIA GPU TUNING & ECO FPS CAP (NVAPI)");
+
+    bool has_nv = u.tel.nv.available || u.tel.nv.sleeping || u.nvapi_fps_ok || u.nvapi_clocks.available;
+    std::wstring nv_badge;
+    uint32_t nv_col = palette::kTextDim;
+    if (!has_nv) {
+        nv_badge = L"No NVIDIA GPU detected";
+    } else if (u.tel.nv.sleeping && !u.tel.nv.available) {
+        nv_badge = L"dGPU Sleeping (D3) \u2022 Not Woken";
+        nv_col = palette::kGreen;
+    } else {
+        nv_badge = L"Cap: ";
+        if (u.nvapi_fps_ok) {
+            nv_badge += (u.nvapi_max_fps == 0) ? L"Off" : (std::to_wstring(u.nvapi_max_fps) + L" FPS");
+        } else {
+            nv_badge += L"-";
+        }
+        if (u.nvapi_clocks.available) {
+            wchar_t obuf[64];
+            swprintf_s(obuf, L"  \u2022  Live %+d / %+d MHz",
+                       u.nvapi_clocks.core_offset_mhz, u.nvapi_clocks.mem_offset_mhz);
+            nv_badge += obuf;
+        }
+        nv_col = u.nvapi_eco_cap_active ? palette::kAmber : palette::kCyan;
+    }
+    c.DrawTextStr(nv_badge, MakeRect(x0 + 275.0f, cn.top + 10.0f, x1 - 16.0f, cn.top + 28.0f),
+                  FontRole::SmallBold, palette::Hex(nv_col), TextAlign::Trailing);
+
+    c.DrawTextStr(L"Eco 60 FPS Cap (NVIDIA Control Panel Global)",
+                  MakeRect(x0 + 16.0f, cn.top + 32.0f, x1 - 80.0f, cn.top + 48.0f),
+                  FontRole::BodyBold, palette::Hex(has_nv ? palette::kTextPrimary : palette::kTextMuted));
+    c.DrawTextStr(L"Caps global frame rate to 60 FPS in Eco mode via NVAPI DRS and restores your previous setting on exit.",
+                  MakeRect(x0 + 16.0f, cn.top + 48.0f, x1 - 80.0f, cn.top + 63.0f),
+                  FontRole::Small, palette::Hex(palette::kTextMuted));
+    c.DrawToggle(ID_TOGGLE_ECO_FPS_CAP, MakeRect(x1 - 66.0f, cn.top + 37.0f, x1 - 16.0f, cn.top + 59.0f),
+                 st.cfg.gpu_tuning.eco_fps_cap_enabled, st.hovered_id == ID_TOGGLE_ECO_FPS_CAP, has_nv);
+
+    c.DrawLine(x0 + 16.0f, cn.top + 68.0f, x1 - 16.0f, cn.top + 68.0f, palette::Hex(palette::kBorder, 0.7f), 1.0f);
+
+    float half_w = (cw - 32.0f - 18.0f) * 0.5f;
+    float sy = cn.top + 73.0f;
+    wchar_t cbuf[48], mbuf[48];
+    swprintf_s(cbuf, L"%+d MHz (-200..+250)", st.cfg.gpu_tuning.core_offset_mhz);
+    swprintf_s(mbuf, L"%+d MHz (-500..+1000)", st.cfg.gpu_tuning.mem_offset_mhz);
+
+    c.DrawTextStr(L"Core Clock Offset", MakeRect(x0 + 16.0f, sy, x0 + 16.0f + half_w * 0.52f, sy + 18.0f),
+                  FontRole::BodyBold, palette::Hex(has_nv ? palette::kTextPrimary : palette::kTextDim));
+    c.DrawTextStr(cbuf, MakeRect(x0 + 16.0f + half_w * 0.45f, sy, x0 + 16.0f + half_w, sy + 18.0f),
+                  FontRole::SmallBold, palette::Hex(palette::kCyan), TextAlign::Trailing);
+    float cfrac = static_cast<float>(std::clamp(st.cfg.gpu_tuning.core_offset_mhz, -200, 250) + 200) / 450.0f;
+    c.DrawSlider(ID_SLIDER_GPU_CORE, MakeRect(x0 + 16.0f, sy + 18.0f, x0 + 16.0f + half_w, sy + 44.0f),
+                 cfrac, st.hovered_id == ID_SLIDER_GPU_CORE, st.dragging_slider_id == ID_SLIDER_GPU_CORE,
+                 has_nv, palette::Hex(palette::kCyan));
+
+    float mx = x0 + 16.0f + half_w + 18.0f;
+    c.DrawTextStr(L"Memory Clock Offset", MakeRect(mx, sy, mx + half_w * 0.55f, sy + 18.0f),
+                  FontRole::BodyBold, palette::Hex(has_nv ? palette::kTextPrimary : palette::kTextDim));
+    c.DrawTextStr(mbuf, MakeRect(mx + half_w * 0.45f, sy, mx + half_w, sy + 18.0f),
+                  FontRole::SmallBold, palette::Hex(0xA855F7), TextAlign::Trailing);
+    float mfrac = static_cast<float>(std::clamp(st.cfg.gpu_tuning.mem_offset_mhz, -500, 1000) + 500) / 1500.0f;
+    c.DrawSlider(ID_SLIDER_GPU_MEM, MakeRect(mx, sy + 18.0f, mx + half_w, sy + 44.0f),
+                 mfrac, st.hovered_id == ID_SLIDER_GPU_MEM, st.dragging_slider_id == ID_SLIDER_GPU_MEM,
+                 has_nv, palette::Hex(0xA855F7));
+
+    bool can_oc = has_nv && IsProcessElevated();
+    c.DrawTextStr(IsProcessElevated()
+                      ? L"Opt-in P-State 0 offsets (cleared automatically on reboot)."
+                      : L"Run as Administrator to write GPU clock offsets.",
+                  MakeRect(x0 + 16.0f, cn.bottom - 38.0f, x1 - 318.0f, cn.bottom - 10.0f),
+                  FontRole::Small, palette::Hex(palette::kTextDim));
+    c.DrawButton(ID_BTN_GPU_OC_RESET, MakeRect(x1 - 310.0f, cn.bottom - 37.0f, x1 - 224.0f, cn.bottom - 10.0f),
+                 L"Reset (0)", false, st.hovered_id == ID_BTN_GPU_OC_RESET, can_oc);
+    c.DrawButton(ID_BTN_GPU_OC_BOOST, MakeRect(x1 - 216.0f, cn.bottom - 37.0f, x1 - 122.0f, cn.bottom - 10.0f),
+                 L"+150/+200", false, st.hovered_id == ID_BTN_GPU_OC_BOOST, can_oc);
+    c.DrawButton(ID_BTN_GPU_OC_APPLY, MakeRect(x1 - 114.0f, cn.bottom - 37.0f, x1 - 16.0f, cn.bottom - 10.0f),
+                 L"Apply OC", false, st.hovered_id == ID_BTN_GPU_OC_APPLY, can_oc, true);
+
+    // Card 3: Detected BIOS & HID Capabilities
+    UiRect c2 = MakeRect(x0, 424.0f, x1, 570.0f);
     c.DrawCard(c2, L"DETECTED BIOS & HID CAPABILITIES");
 
     float mid = x0 + cw * 0.5f;
     auto draw_kv = [&](float rx, float ry, float rw, const wchar_t* k, const std::wstring& v) {
-        c.DrawTextStr(k, MakeRect(rx, ry, rx + 102.0f, ry + 24.0f),
+        c.DrawTextStr(k, MakeRect(rx, ry, rx + 96.0f, ry + 20.0f),
                       FontRole::SmallBold, palette::Hex(palette::kTextDim));
-        c.DrawTextStr(v, MakeRect(rx + 102.0f, ry, rx + rw, ry + 24.0f),
+        c.DrawTextStr(v, MakeRect(rx + 96.0f, ry, rx + rw, ry + 20.0f),
                       FontRole::Small, palette::Hex(palette::kTextPrimary));
     };
 
     float colw = (cw - 44.0f) * 0.5f;
     std::wstring mux_s = u.bios_ready ? FormatGpuSupportMask(u.caps.gpu_support_mask) : L"(Admin req.)";
-    std::wstring fan_s = u.bios_ready ? (std::to_wstring(u.caps.fan_count) + L" fans" +
-                                         (u.caps.clean_creek_supported ? L" + CleanCreek" : L""))
-                                      : L"(Admin req.)";
+    std::wstring fan_s = u.bios_ready
+                             ? (std::to_wstring(u.caps.fan_count) + L" fans" +
+                                (u.caps.desktop_sw_fan_supported ? L" (Desktop 0x32)" : L"") +
+                                (u.caps.clean_creek_supported ? L" + CleanCreek" : L""))
+                             : L"(Admin req.)";
     std::wstring kb_s = u.bios_ready ? KeyboardLightingTypeName(u.caps.kb_type) : L"(Admin req.)";
     std::wstring hid_s = std::to_wstring(u.hid_dev_count) +
                          (u.hid_dev_count == 1 ? L" HID lighting device" : L" HID lighting devices");
@@ -3327,20 +3919,34 @@ void RenderPageGpuMux(AppState& st, float x0, float x1) {
     std::wstring gp_s = u.bios_ready ? (u.caps.gpu_power_supported ? L"cTGP + Dynamic Boost (PPAB)" : L"Not supported")
                                      : L"(Admin req.)";
     std::wstring psu_s = (u.bios_ready && u.caps.design.valid)
-                             ? (std::to_wstring(u.caps.design.shipping_adapter_watts) + L" W Design PSU")
+                             ? (std::to_wstring(u.caps.design.shipping_adapter_watts) + L" W (" +
+                                (u.caps.is_desktop ? L"Desktop)" : L"Laptop)"))
                              : L"(Admin req.)";
+    std::wstring xmp_s = !u.bios_ready
+                             ? L"(Admin req.)"
+                             : (u.caps.memory_xmp.valid
+                                    ? (std::wstring(u.caps.memory_xmp.hp_certified ? L"HP Certified" : L"Supported") +
+                                       (!u.caps.memory_xmp.speeds_mhz.empty()
+                                            ? (L" (" + std::to_wstring(u.caps.memory_xmp.speeds_mhz.back()) + L" MHz)")
+                                            : L""))
+                                    : L"Standard / BIOS Managed");
+    std::wstring brd_s = u.sys_info.baseboard_product;
+    if (u.bios_ready && u.caps.load_line_supported) {
+        brd_s += L" \u2022 LLC Lvl " + std::to_wstring(u.caps.current_load_line) + L"/" +
+                 std::to_wstring(u.caps.design.load_line_levels);
+    }
 
-    draw_kv(x0 + 16.0f, c2.top + 42.0f, colw, L"GPU MUX", mux_s);
-    draw_kv(x0 + 16.0f, c2.top + 78.0f, colw, L"Thermal Ver", tp_s);
-    draw_kv(x0 + 16.0f, c2.top + 114.0f, colw, L"Unleashed", unl_s);
-    draw_kv(x0 + 16.0f, c2.top + 150.0f, colw, L"Fans", fan_s);
-    draw_kv(x0 + 16.0f, c2.top + 186.0f, colw, L"GPU Power", gp_s);
+    draw_kv(x0 + 16.0f, c2.top + 32.0f, colw, L"GPU MUX", mux_s);
+    draw_kv(x0 + 16.0f, c2.top + 53.0f, colw, L"Thermal Ver", tp_s);
+    draw_kv(x0 + 16.0f, c2.top + 74.0f, colw, L"Unleashed", unl_s);
+    draw_kv(x0 + 16.0f, c2.top + 95.0f, colw, L"Fans", fan_s);
+    draw_kv(x0 + 16.0f, c2.top + 116.0f, colw, L"GPU Power", gp_s);
 
-    draw_kv(mid + 6.0f, c2.top + 42.0f, colw, L"Keyboard", kb_s);
-    draw_kv(mid + 6.0f, c2.top + 78.0f, colw, L"USB HID", hid_s);
-    draw_kv(mid + 6.0f, c2.top + 114.0f, colw, L"Hotkeys", L"OMEN Key, Fn+P, Fn+F4");
-    draw_kv(mid + 6.0f, c2.top + 150.0f, colw, L"Design PSU", psu_s);
-    draw_kv(mid + 6.0f, c2.top + 186.0f, colw, L"SKU / Board", u.sys_info.sku + L" / " + u.sys_info.baseboard_product);
+    draw_kv(mid + 6.0f, c2.top + 32.0f, colw, L"Keyboard", kb_s);
+    draw_kv(mid + 6.0f, c2.top + 53.0f, colw, L"USB HID", hid_s);
+    draw_kv(mid + 6.0f, c2.top + 74.0f, colw, L"Memory XMP", xmp_s);
+    draw_kv(mid + 6.0f, c2.top + 95.0f, colw, L"Design PSU", psu_s);
+    draw_kv(mid + 6.0f, c2.top + 116.0f, colw, L"Board / LLC", brd_s);
 }
 
 void RenderPageSettings(AppState& st, float x0, float x1) {
@@ -3555,8 +4161,8 @@ void RenderPagePerfPower(AppState& st, float x0, float x1) {
     const auto& u = st.ui;
     float cw = x1 - x0;
 
-    // Card 1: BIOS CPU Power Limits (PL1 / PL2 / PL4 / IccMax)
-    UiRect c1 = MakeRect(x0, 62.0f, x1, 366.0f);
+    // Card 1: BIOS CPU Power Limits (PL1 / PL2 / PL4 / IccMax in clean 2x2 grid)
+    UiRect c1 = MakeRect(x0, 62.0f, x1, 256.0f);
     c.DrawCard(c1, L"BIOS CPU POWER LIMITS");
 
     std::wstring pwr_fmt = u.bios_ready
@@ -3584,44 +4190,121 @@ void RenderPagePerfPower(AppState& st, float x0, float x1) {
         uint16_t max_v;
         uint32_t col;
     } sliders[4] = {
-        {ID_SLIDER_PL1, L"PL1 Sustained Power", L" W", st.cfg.bios_power.pl1_watts, 15, max_pl1, palette::kCyan},
-        {ID_SLIDER_PL2, L"PL2 Short Burst Power", L" W", st.cfg.bios_power.pl2_watts, 25, max_pl2, palette::kAmber},
-        {ID_SLIDER_PL4, L"PL4 Peak Instant Power", L" W", st.cfg.bios_power.pl4_watts, 60, max_pl4, palette::kAccent},
-        {ID_SLIDER_ICC, L"IccMax Core Current Limit", L" A", st.cfg.bios_power.icc_max_amps, 60, 240, 0xA855F7},
+        {ID_SLIDER_PL1, L"PL1 Sustained", L" W", st.cfg.bios_power.pl1_watts, 15, max_pl1, palette::kCyan},
+        {ID_SLIDER_PL2, L"PL2 Burst", L" W", st.cfg.bios_power.pl2_watts, 25, max_pl2, palette::kAmber},
+        {ID_SLIDER_PL4, L"PL4 Peak", L" W", st.cfg.bios_power.pl4_watts, 60, max_pl4, palette::kAccent},
+        {ID_SLIDER_ICC, L"IccMax Current", L" A", st.cfg.bios_power.icc_max_amps, 60, 240, 0xA855F7},
     };
 
+    float col_w = (cw - 32.0f - 18.0f) * 0.5f;
     for (int i = 0; i < 4; ++i) {
-        float ry = c1.top + 36.0f + static_cast<float>(i) * 50.0f;
+        int col = i % 2;
+        int row = i / 2;
+        float sx = x0 + 16.0f + static_cast<float>(col) * (col_w + 18.0f);
+        float ry = c1.top + 36.0f + static_cast<float>(row) * 52.0f;
         c.DrawTextStr(sliders[i].label,
-                      MakeRect(x0 + 16.0f, ry, x0 + 280.0f, ry + 18.0f),
+                      MakeRect(sx, ry, sx + col_w * 0.55f, ry + 18.0f),
                       FontRole::BodyBold,
                       palette::Hex(u.bios_ready ? palette::kTextPrimary : palette::kTextMuted));
         std::wstring vstr = std::to_wstring(sliders[i].val) + sliders[i].unit +
-                            L"  (" + std::to_wstring(sliders[i].min_v) + L"-" + std::to_wstring(sliders[i].max_v) + L")";
-        c.DrawTextStr(vstr, MakeRect(x1 - 220.0f, ry, x1 - 16.0f, ry + 18.0f),
+                            L" (" + std::to_wstring(sliders[i].min_v) + L"-" + std::to_wstring(sliders[i].max_v) + L")";
+        c.DrawTextStr(vstr, MakeRect(sx + col_w * 0.45f, ry, sx + col_w, ry + 18.0f),
                       FontRole::SmallBold, palette::Hex(sliders[i].col), TextAlign::Trailing);
         float frac = (sliders[i].max_v > sliders[i].min_v)
                          ? static_cast<float>(sliders[i].val - sliders[i].min_v) /
                                static_cast<float>(sliders[i].max_v - sliders[i].min_v)
                          : 0.0f;
-        c.DrawSlider(sliders[i].id, MakeRect(x0 + 16.0f, ry + 18.0f, x1 - 16.0f, ry + 44.0f),
+        c.DrawSlider(sliders[i].id, MakeRect(sx, ry + 18.0f, sx + col_w, ry + 44.0f),
                      frac, st.hovered_id == sliders[i].id, st.dragging_slider_id == sliders[i].id,
                      true, palette::Hex(sliders[i].col));
     }
 
-    c.DrawLine(x0 + 16.0f, c1.bottom - 52.0f, x1 - 16.0f, c1.bottom - 52.0f, palette::Hex(palette::kBorder, 0.7f), 1.0f);
-    c.DrawTextStr(L"Applied on demand via BIOS WMI. Reset Stock reloads the active profile defaults.",
-                  MakeRect(x0 + 16.0f, c1.bottom - 44.0f, x1 - 270.0f, c1.bottom - 12.0f),
-                  FontRole::Small, palette::Hex(palette::kTextDim));
+    c.DrawLine(x0 + 16.0f, c1.bottom - 48.0f, x1 - 16.0f, c1.bottom - 48.0f, palette::Hex(palette::kBorder, 0.7f), 1.0f);
+    if (u.bios_ready && u.caps.load_line_supported) {
+        uint8_t cur_ll = (u.caps.current_load_line > 0) ? u.caps.current_load_line : u.caps.design.default_load_line;
+        c.DrawTextStr(L"CPU LLC:", MakeRect(x0 + 16.0f, c1.bottom - 39.0f, x0 + 76.0f, c1.bottom - 11.0f),
+                      FontRole::SmallBold, palette::Hex(palette::kTextPrimary));
+        c.DrawButton(ID_BTN_LLC_DEC, MakeRect(x0 + 76.0f, c1.bottom - 38.0f, x0 + 106.0f, c1.bottom - 12.0f),
+                     L"-", false, st.hovered_id == ID_BTN_LLC_DEC, cur_ll > 1);
+        std::wstring ll_txt = L"Lvl " + std::to_wstring(cur_ll) + L" / " +
+                              std::to_wstring(u.caps.design.load_line_levels) + L" (def " +
+                              std::to_wstring(u.caps.design.default_load_line) + L")";
+        c.DrawTextStr(ll_txt, MakeRect(x0 + 110.0f, c1.bottom - 39.0f, x0 + 236.0f, c1.bottom - 11.0f),
+                      FontRole::SmallBold, palette::Hex(palette::kCyan), TextAlign::Center);
+        c.DrawButton(ID_BTN_LLC_INC, MakeRect(x0 + 240.0f, c1.bottom - 38.0f, x0 + 270.0f, c1.bottom - 12.0f),
+                     L"+", false, st.hovered_id == ID_BTN_LLC_INC, cur_ll < u.caps.design.load_line_levels);
+    } else {
+        c.DrawTextStr(L"Manual limits override profile defaults until Reset Stock or profile switch.",
+                      MakeRect(x0 + 16.0f, c1.bottom - 40.0f, x1 - 270.0f, c1.bottom - 10.0f),
+                      FontRole::Small, palette::Hex(palette::kTextDim));
+    }
     c.DrawButton(ID_BTN_PWR_RESET,
-                 MakeRect(x1 - 260.0f, c1.bottom - 42.0f, x1 - 154.0f, c1.bottom - 12.0f),
+                 MakeRect(x1 - 260.0f, c1.bottom - 39.0f, x1 - 154.0f, c1.bottom - 11.0f),
                  L"Reset Stock", false, st.hovered_id == ID_BTN_PWR_RESET, u.bios_ready);
     c.DrawButton(ID_BTN_PWR_APPLY,
-                 MakeRect(x1 - 146.0f, c1.bottom - 42.0f, x1 - 16.0f, c1.bottom - 12.0f),
+                 MakeRect(x1 - 146.0f, c1.bottom - 39.0f, x1 - 16.0f, c1.bottom - 11.0f),
                  L"Apply to BIOS", false, st.hovered_id == ID_BTN_PWR_APPLY, u.bios_ready, true);
 
-    // Card 2: CleanCreek Reverse-Fan Dust Cleaning
-    UiRect c2 = MakeRect(x0, 378.0f, x1, 576.0f);
+    // Card 2: Closed-Loop Adaptive Power Governor (IR Surface Temp, GPU Power Sharing, Battery Drain)
+    UiRect cg = MakeRect(x0, 266.0f, x1, 404.0f);
+    c.DrawCard(cg, L"ADAPTIVE POWER GOVERNOR (AC)");
+
+    std::wstring gstat;
+    uint32_t gcol = palette::kTextDim;
+    if (!st.cfg.adaptive_power.enabled) {
+        gstat = L"Disabled (Static Limits)";
+    } else if (!u.bios_ready) {
+        gstat = L"Admin required";
+    } else if (!u.gov_active) {
+        gstat = u.tel.on_ac_power ? L"Standby (Eco / Quiet)" : L"Standby (Battery)";
+    } else {
+        gstat = std::wstring(PowerClipReasonName(u.gov_clip_reason)) + L"  \u2022  PL1 " +
+                std::to_wstring(u.gov_active_pl1) + L" W";
+        gcol = (u.gov_clip_reason == PowerClipReason::None) ? palette::kGreen : palette::kAmber;
+    }
+    c.DrawTextStr(gstat, MakeRect(x0 + 240.0f, cg.top + 10.0f, x1 - 16.0f, cg.top + 28.0f),
+                  FontRole::SmallBold, palette::Hex(gcol), TextAlign::Trailing);
+
+    c.DrawTextStr(L"Dynamic IR surface-temp throttling, GPU power sharing, PCH/VRM caps & battery-drain protection",
+                  MakeRect(x0 + 16.0f, cg.top + 36.0f, x1 - 90.0f, cg.top + 56.0f),
+                  FontRole::Small, palette::Hex(palette::kTextMuted));
+    c.DrawToggle(ID_TOGGLE_ADAPTIVE_PWR,
+                 MakeRect(x1 - 66.0f, cg.top + 34.0f, x1 - 16.0f, cg.top + 58.0f),
+                 st.cfg.adaptive_power.enabled, st.hovered_id == ID_TOGGLE_ADAPTIVE_PWR, true);
+
+    float gy = cg.top + 70.0f;
+    float surf_frac = static_cast<float>(std::clamp<int>(st.cfg.adaptive_power.unleashed_surface_temp_c, 42, 54) - 42) / 12.0f;
+    c.DrawTextStr(L"Unleashed Surface Limit",
+                  MakeRect(x0 + 16.0f, gy, x0 + 16.0f + col_w * 0.65f, gy + 18.0f),
+                  FontRole::BodyBold,
+                  palette::Hex(st.cfg.adaptive_power.enabled ? palette::kTextPrimary : palette::kTextDim));
+    c.DrawTextStr(std::to_wstring(st.cfg.adaptive_power.unleashed_surface_temp_c) + L"\u00B0C (42-54)",
+                  MakeRect(x0 + 16.0f + col_w * 0.55f, gy, x0 + 16.0f + col_w, gy + 18.0f),
+                  FontRole::SmallBold, palette::Hex(palette::kAmber), TextAlign::Trailing);
+    c.DrawSlider(ID_SLIDER_SURF_TEMP,
+                 MakeRect(x0 + 16.0f, gy + 18.0f, x0 + 16.0f + col_w, gy + 44.0f),
+                 surf_frac, st.hovered_id == ID_SLIDER_SURF_TEMP,
+                 st.dragging_slider_id == ID_SLIDER_SURF_TEMP,
+                 st.cfg.adaptive_power.enabled, palette::Hex(palette::kAmber));
+
+    float bx = x0 + 16.0f + col_w + 18.0f;
+    float drain_frac = static_cast<float>(std::clamp<int>(st.cfg.adaptive_power.max_battery_drain_pct, 10, 40) - 10) / 30.0f;
+    c.DrawTextStr(L"Max Battery Drain (AC)",
+                  MakeRect(bx, gy, bx + col_w * 0.65f, gy + 18.0f),
+                  FontRole::BodyBold,
+                  palette::Hex(st.cfg.adaptive_power.enabled ? palette::kTextPrimary : palette::kTextDim));
+    c.DrawTextStr(std::to_wstring(st.cfg.adaptive_power.max_battery_drain_pct) + L"% (floor " +
+                      std::to_wstring(100 - st.cfg.adaptive_power.max_battery_drain_pct) + L"%)",
+                  MakeRect(bx + col_w * 0.55f, gy, bx + col_w, gy + 18.0f),
+                  FontRole::SmallBold, palette::Hex(palette::kCyan), TextAlign::Trailing);
+    c.DrawSlider(ID_SLIDER_BATT_DRAIN,
+                 MakeRect(bx, gy + 18.0f, bx + col_w, gy + 44.0f),
+                 drain_frac, st.hovered_id == ID_SLIDER_BATT_DRAIN,
+                 st.dragging_slider_id == ID_SLIDER_BATT_DRAIN,
+                 st.cfg.adaptive_power.enabled, palette::Hex(palette::kCyan));
+
+    // Card 3: CleanCreek Reverse-Fan Dust Cleaning
+    UiRect c2 = MakeRect(x0, 414.0f, x1, 582.0f);
     c.DrawCard(c2, L"CLEANCREEK REVERSE-FAN CLEANING");
 
     bool cc_sup = u.bios_ready && (u.caps.clean_creek_supported || u.caps.legacy_clean_creek_supported);
@@ -3646,7 +4329,7 @@ void RenderPagePerfPower(AppState& st, float x0, float x1) {
 
     int cpu_t = u.tel.cpu_temp_c;
     int gpu_t = u.tel.nv.available ? u.tel.nv.temp_c : -1;
-    int ir_t = u.bios_sensors.ir_temp_c;
+    int ir_t = u.caps.design.use_board_sensor_as_ir ? u.bios_sensors.ambient_temp_c : u.bios_sensors.ir_temp_c;
     std::wstring safety_reason;
     bool safe_ok = CheckCleanCreekSafety(u.tel.on_ac_power, cpu_t, gpu_t, ir_t, safety_reason);
 
@@ -3666,16 +4349,16 @@ void RenderPagePerfPower(AppState& st, float x0, float x1) {
     };
     for (int i = 0; i < 4; ++i) {
         float px = x0 + 16.0f + static_cast<float>(i) * (pill_w + 8.0f);
-        UiRect pr = MakeRect(px, c2.top + 38.0f, px + pill_w, c2.top + 88.0f);
+        UiRect pr = MakeRect(px, c2.top + 34.0f, px + pill_w, c2.top + 80.0f);
         c.FillRoundRect(pr, 8.0f, palette::Hex(palette::kBgControl));
-        c.DrawTextStr(cpills[i].k, MakeRect(pr.left + 10.0f, pr.top + 5.0f, pr.right - 8.0f, pr.top + 20.0f),
+        c.DrawTextStr(cpills[i].k, MakeRect(pr.left + 10.0f, pr.top + 4.0f, pr.right - 8.0f, pr.top + 18.0f),
                       FontRole::Small, palette::Hex(palette::kTextDim));
-        c.DrawTextStr(cpills[i].v, MakeRect(pr.left + 10.0f, pr.top + 22.0f, pr.right - 8.0f, pr.bottom - 5.0f),
+        c.DrawTextStr(cpills[i].v, MakeRect(pr.left + 10.0f, pr.top + 20.0f, pr.right - 8.0f, pr.bottom - 4.0f),
                       FontRole::SmallBold, palette::Hex(cpills[i].col));
     }
 
     // Progress bar for active 15s reverse cycle
-    UiRect bar = MakeRect(x0 + 16.0f, c2.top + 102.0f, x1 - 16.0f, c2.top + 114.0f);
+    UiRect bar = MakeRect(x0 + 16.0f, c2.top + 90.0f, x1 - 16.0f, c2.top + 102.0f);
     c.FillRoundRect(bar, 5.0f, palette::Hex(0x232838));
     if (u.clean_creek_running) {
         float prog = std::clamp(static_cast<float>(15 - u.clean_creek_remaining_sec) / 15.0f, 0.08f, 1.0f);
@@ -3688,12 +4371,12 @@ void RenderPagePerfPower(AppState& st, float x0, float x1) {
                                : (!u.bios_ready
                                       ? L"Run as Administrator to check CleanCreek support and trigger dust cleaning."
                                       : (cc_sup ? safety_reason : L"Your laptop BIOS does not expose reverse-fan hardware."));
-    c.DrawTextStr(cc_note, MakeRect(x0 + 16.0f, c2.bottom - 54.0f, x1 - 208.0f, c2.bottom - 14.0f),
+    c.DrawTextStr(cc_note, MakeRect(x0 + 16.0f, c2.bottom - 46.0f, x1 - 208.0f, c2.bottom - 10.0f),
                   FontRole::Small, palette::Hex(palette::kTextMuted));
 
     bool can_cc = u.clean_creek_running || (cc_sup && safe_ok);
     c.DrawButton(ID_BTN_CLEANCREEK,
-                 MakeRect(x1 - 196.0f, c2.bottom - 48.0f, x1 - 16.0f, c2.bottom - 16.0f),
+                 MakeRect(x1 - 196.0f, c2.bottom - 44.0f, x1 - 16.0f, c2.bottom - 12.0f),
                  u.clean_creek_running ? L"Stop Dust Clean" : L"Start 15s Dust Clean",
                  u.clean_creek_running, st.hovered_id == ID_BTN_CLEANCREEK, can_cc,
                  u.clean_creek_running, palette::Hex(u.clean_creek_running ? palette::kAccent : palette::kCyan));
@@ -4014,6 +4697,23 @@ void UpdateSliderFromX(AppState& st, int slider_id, float dip_x, bool commit_hw)
         SanitizeBiosPowerLimits(st.cfg.bios_power, psu, two_b);
         RequestRepaint(st);
         if (commit_hw) PersistConfig(st);
+    } else if (slider_id == ID_SLIDER_SURF_TEMP || slider_id == ID_SLIDER_BATT_DRAIN) {
+        if (slider_id == ID_SLIDER_SURF_TEMP) {
+            st.cfg.adaptive_power.unleashed_surface_temp_c =
+                static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(42.0f + t * 12.0f)), 42, 54));
+        } else {
+            int raw = static_cast<int>(std::lround(10.0f + t * 30.0f));
+            raw = ((raw + 2) / 5) * 5;  // 5% steps matching HP 10..40% slider
+            st.cfg.adaptive_power.max_battery_drain_pct = static_cast<uint8_t>(std::clamp(raw, 10, 40));
+        }
+        RequestRepaint(st);
+        if (commit_hw) {
+            PersistConfig(st);
+            HwCmd c{};
+            c.kind = HwCmdKind::UpdateAdaptivePowerConfig;
+            c.adaptive_power = st.cfg.adaptive_power;
+            EnqueueCmd(st, std::move(c), true);
+        }
     } else if (slider_id == ID_SLIDER_MON_BRIGHT || slider_id == ID_SLIDER_MON_CONTRAST) {
         if (st.ui.external_monitors.empty()) return;
         int sel = std::clamp(st.selected_mon_idx, 0, static_cast<int>(st.ui.external_monitors.size()) - 1);
@@ -4031,6 +4731,18 @@ void UpdateSliderFromX(AppState& st, int slider_id, float dip_x, bool commit_hw)
             c.value = pct;
             EnqueueCmd(st, std::move(c), true);
         }
+    } else if (slider_id == ID_SLIDER_GPU_CORE || slider_id == ID_SLIDER_GPU_MEM) {
+        if (slider_id == ID_SLIDER_GPU_CORE) {
+            int raw = static_cast<int>(std::lround(-200.0f + t * 450.0f));
+            raw = ((raw + (raw >= 0 ? 2 : -2)) / 5) * 5;
+            st.cfg.gpu_tuning.core_offset_mhz = std::clamp(raw, -200, 250);
+        } else {
+            int raw = static_cast<int>(std::lround(-500.0f + t * 1500.0f));
+            raw = ((raw + (raw >= 0 ? 12 : -12)) / 25) * 25;
+            st.cfg.gpu_tuning.mem_offset_mhz = std::clamp(raw, -500, 1000);
+        }
+        RequestRepaint(st);
+        if (commit_hw) PersistConfig(st);
     }
 }
 
@@ -4040,6 +4752,10 @@ void HandleClick(AppState& st, int id, float dip_x, float dip_y) {
     if (id >= ID_NAV_DASHBOARD && id <= ID_NAV_ABOUT) {
         st.active_page = id - ID_NAV_DASHBOARD;
         st.ui_page.store(st.active_page, std::memory_order_relaxed);
+        if (st.active_page == 5 && st.disp_subtab == 0 && !st.nvapi_auto_queried) {
+            st.nvapi_auto_queried = true;
+            EnqueueCmd(st, {HwCmdKind::RefreshNvApi}, true);
+        }
         if (st.active_page == 6) {
             EnqueueCmd(st, {HwCmdKind::RefreshHubStatus}, true);
         }
@@ -4115,9 +4831,9 @@ void HandleClick(AppState& st, int id, float dip_x, float dip_y) {
     if (id == ID_GPUPWR_MIN || id == ID_GPUPWR_MED || id == ID_GPUPWR_MAX) {
         HwCmd c{};
         c.kind = HwCmdKind::SetGpuPower;
-        if (id == ID_GPUPWR_MIN) { c.gpu_power = {false, false, 5, 0}; c.text = L"Minimum (D5)"; }
-        else if (id == ID_GPUPWR_MED) { c.gpu_power = {true, false, 1, 0}; c.text = L"Medium (cTGP)"; }
-        else { c.gpu_power = {true, true, 1, 0}; c.text = L"Maximum (cTGP + Dynamic Boost)"; }
+        if (id == ID_GPUPWR_MIN) { c.gpu_power = {false, false, 1, 87}; c.text = L"Minimum (Base TGP)"; }
+        else if (id == ID_GPUPWR_MED) { c.gpu_power = {true, false, 1, 87}; c.text = L"Medium (cTGP)"; }
+        else { c.gpu_power = {true, true, 1, 87}; c.text = L"Maximum (cTGP + Dynamic Boost)"; }
         st.ui.gpu_power = c.gpu_power;
         RequestRepaint(st);
         EnqueueCmd(st, std::move(c));
@@ -4181,6 +4897,8 @@ void HandleClick(AppState& st, int id, float dip_x, float dip_y) {
 
     if (id == ID_SLIDER_FAN || id == ID_SLIDER_BRIGHT || id == ID_SLIDER_SPEED ||
         id == ID_SLIDER_PL1 || id == ID_SLIDER_PL2 || id == ID_SLIDER_PL4 || id == ID_SLIDER_ICC ||
+        id == ID_SLIDER_SURF_TEMP || id == ID_SLIDER_BATT_DRAIN ||
+        id == ID_SLIDER_GPU_CORE || id == ID_SLIDER_GPU_MEM ||
         id == ID_SLIDER_MON_BRIGHT || id == ID_SLIDER_MON_CONTRAST) {
         st.dragging_slider_id = id;
         SetCapture(st.hwnd);
@@ -4205,6 +4923,63 @@ void HandleClick(AppState& st, int id, float dip_x, float dip_y) {
     if (id == ID_BTN_PWR_RESET) {
         SetUiStatusLocal(st, L"Reloading stock BIOS power limits...");
         EnqueueCmd(st, {HwCmdKind::ResetBiosPowerLimits}, true);
+        return;
+    }
+    if (id == ID_TOGGLE_ADAPTIVE_PWR) {
+        st.cfg.adaptive_power.enabled = !st.cfg.adaptive_power.enabled;
+        PersistConfig(st);
+        RequestRepaint(st);
+        HwCmd c{};
+        c.kind = HwCmdKind::UpdateAdaptivePowerConfig;
+        c.adaptive_power = st.cfg.adaptive_power;
+        EnqueueCmd(st, std::move(c), true);
+        return;
+    }
+    if (id == ID_BTN_LLC_DEC || id == ID_BTN_LLC_INC) {
+        if (st.ui.bios_ready && st.ui.caps.load_line_supported) {
+            int cur = (st.ui.caps.current_load_line > 0)
+                          ? st.ui.caps.current_load_line : st.ui.caps.design.default_load_line;
+            int next = std::clamp(cur + (id == ID_BTN_LLC_INC ? 1 : -1),
+                                  1, static_cast<int>(st.ui.caps.design.load_line_levels));
+            if (next != cur) {
+                st.cfg.load_line_level = static_cast<uint8_t>(next);
+                st.ui.caps.current_load_line = static_cast<uint8_t>(next);
+                PersistConfig(st);
+                RequestRepaint(st);
+                HwCmd c{};
+                c.kind = HwCmdKind::SetLoadLine;
+                c.value = static_cast<uint8_t>(next);
+                EnqueueCmd(st, std::move(c), true);
+            }
+        }
+        return;
+    }
+    if (id == ID_TOGGLE_ECO_FPS_CAP) {
+        st.cfg.gpu_tuning.eco_fps_cap_enabled = !st.cfg.gpu_tuning.eco_fps_cap_enabled;
+        PersistConfig(st);
+        RequestRepaint(st);
+        HwCmd c{};
+        c.kind = HwCmdKind::ToggleEcoFpsCap;
+        c.flag = st.cfg.gpu_tuning.eco_fps_cap_enabled;
+        EnqueueCmd(st, std::move(c), true);
+        return;
+    }
+    if (id == ID_BTN_GPU_OC_APPLY || id == ID_BTN_GPU_OC_BOOST || id == ID_BTN_GPU_OC_RESET) {
+        if (id == ID_BTN_GPU_OC_RESET) {
+            st.cfg.gpu_tuning.core_offset_mhz = 0;
+            st.cfg.gpu_tuning.mem_offset_mhz = 0;
+        } else if (id == ID_BTN_GPU_OC_BOOST) {
+            st.cfg.gpu_tuning.core_offset_mhz = 150;
+            st.cfg.gpu_tuning.mem_offset_mhz = 200;
+        }
+        PersistConfig(st);
+        RequestRepaint(st);
+        SetUiStatusLocal(st, L"Applying NVIDIA GPU P0 clock offsets...");
+        HwCmd c{};
+        c.kind = HwCmdKind::ApplyGpuClocks;
+        c.int_a = st.cfg.gpu_tuning.core_offset_mhz;
+        c.int_b = st.cfg.gpu_tuning.mem_offset_mhz;
+        EnqueueCmd(st, std::move(c), true);
         return;
     }
     if (id == ID_BTN_CLEANCREEK) {

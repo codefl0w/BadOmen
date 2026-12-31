@@ -73,10 +73,16 @@ Call this first on startup to adapt automatically to any OMEN or Victus model wi
 | Offset | Field | Decoding |
 | --- | --- | --- |
 | `0..1` | Shipping AC Adapter Wattage | `uint16` little-endian (`buf[0] \| (buf[1] << 8)`), in Watts (e.g., `230`, `280`, `330`) |
-| `2` | Platform flags (raw) | Reserved / platform revision byte |
+| `2` | Platform flags (raw) | Base thermal / TDP spec byte |
 | `3` | Thermal Policy Version | `0` = **V0 (Legacy)**, `>= 1` = **V1 (Modern)** (see forced-V0 quirk below) |
 | `4` | Feature Capability Bitmask | See bit table below |
+| `5` | Default PL4 (1-byte) | Intel 1-byte default PL4 limit in Watts (0 on AMD) |
+| `6` | BIOS OC Capability | Bit `0` (`0x01`) = `IsBiosDefinedOcSupport` (AMD PBO / BIOS-defined OC) |
 | `7` | Supported GPU MUX Bitmask | See GPU support mask table below |
+| `8` | Default Concurrent TDP | Baseline TPP watts (`DefaultConcurrentTdp`, e.g., `45` W on 8E35) |
+| `9` | CPU Load-Line Calibration | Low nibble (`& 0x0F`) = supported levels; high nibble (`>> 4`) = default level |
+| `10` | BIOS Thermal Sensor Bitmask | Bit 0=IR, Bit 1=Board, Bit 2=PCH, Bit 3=VR, Bit 4=NB Ambient (if Bit 0=0 and Bit 1=1, sensor 1 replaces IR on 2026+ laptops) |
+| `11` | Hardware Hotkey Bitmask | Bit `0` (`0x01`) = `Fn+P`, Bit `1` (`0x02`) = `Fn+F1` |
 
 ### Byte 4 Bitmask (Feature Capabilities)
 
@@ -85,6 +91,7 @@ Call this first on startup to adapt automatically to any OMEN or Victus model wi
 | `0` | `0x01` | Software fan control supported (`0x20008 / 0x2E` and `0x2F`) |
 | `1` | `0x02` | Extreme / Unleashed thermal profile supported (`0x04` / `L8`) |
 | `2` | `0x04` | Extreme / Unleashed mode unlocked |
+| `3` | `0x08` | Desktop BIOS owns fan control (`IsDTBiosControl`) |
 | `4` | `0x10` | Extended 2-byte power limit protocol (`0x20008 / 0x37`) supported instead of 1-byte (`0x29`) |
 
 ### Forced-V0 Board ID Quirk
@@ -144,13 +151,14 @@ Sets the EC/BIOS thermal power envelope and whether the BIOS or software owns fa
 
 ## 5. Fans, Fan Tables, Max Fan & CleanCreek
 
-### 5.1 Fan Count & Protection Flags (`0x20008 / 0x10`)
+### 5.1 Fan Count, Protection Flags & EC Watchdog Heartbeat (`0x20008 / 0x10`)
 
 - **Input**: `Size = 4`, `{0, 0, 0, 0}`
 - **Output**: `hpqBIOSInt4`
 - **Layout**:
   - `data[0]`: Number of fans (`1`, `2`, or `3`)
   - `data[1]`: Protection flags: bit 0 (`0x01`) = OCP (Over-Current Protection active), bit 1 (`0x02`) = OTP (Over-Temperature Protection active)
+- **30-Second EC Watchdog Heartbeat**: HP's `PowerControlBase.RunHeartbeatLoop` invokes `0x20008 / 0x10` every **30 seconds** (and immediately after sleep resume) to keep the Embedded Controller watchdog alive so active thermal/power/fan overrides do not revert to BIOS defaults while running in the background.
 
 ### 5.2 Fan Roles & Modern CleanCreek Bitmask (`0x20008 / 0x2C`)
 
@@ -184,7 +192,7 @@ Returns the exact factory-calibrated RPM step table and acoustic dB ratings for 
     - `tuple[0 .. num_fans - 1]`: Fan speeds in **100-RPM units** (e.g., `22` = `2200 RPM`, `55` = `5500 RPM`)
     - `tuple[num_fans]`: Estimated acoustic noise in dB
 
-To convert a `0..100%` slider or fan curve target into BIOS fan levels, linearly index into `rows[round((percent / 100.0) * (rows.size() - 1))]`.
+To convert a target CPU fan speed (`cpu_level` in 100-RPM units, or `0` for silent idle) into multi-fan BIOS levels, match HP's `SwFanControlTable.GetSameLevelFans`: find the highest table row with `row[0] <= cpu_level`, set `fan0 = cpu_level`, `fan1 = (row[1] == 0) ? 0 : cpu_level + (row[1] - row[0])`, and use `row[i]` directly for `fan2+` on 3-fan notebooks. For a `0..100%` manual slider, linearly interpolate `cpu_level` across `MinFan0Level..MaxFan0Level` before applying `GetSameLevelFans`.
 
 ### 5.4 Live Fan Speeds (`0x20008 / 0x2D`)
 
@@ -202,6 +210,7 @@ To convert a `0..100%` slider or fan curve target into BIOS fan levels, linearly
 
 - **Input**: `Size = 128`, `hpqBData[0..fan_count-1]` = target speeds in **100-RPM units** (e.g., `{32, 30, 0, ...}` = 3200 RPM / 3000 RPM), remaining bytes `0x00`.
 - **Output**: `hpqBIOSInt4`
+- **Required handshake before `0x20008 / 0x2E`**: Always disable Max Fan (`0x20008 / 0x27 = 0`) and send `0x20008 / 0x1A` with `fan_control_by_bios = 0` (`byte[2] = 0`) before writing manual/curve fan speeds to `0x2E`. Leaving `fan_control_by_bios = 1` causes the BIOS EC fan loop to fight or override software fan writes.
 - **EC Watchdog (~120 seconds)**: HP's Embedded Controller automatically reverts manual fan speeds back to BIOS Auto if it does not receive a `0x20008 / 0x2E` refresh within roughly 120 seconds. Re-send the active manual levels every **25-30 seconds** while manual or custom-curve control is active.
 - **Returning to BIOS Auto**:
   1. Call `SetMaxFan(false)` (`0x20008 / 0x27`, `{0,0,0,0}`).
@@ -235,9 +244,18 @@ Older OMEN models expose firmware-timed reverse fan cleaning under BIOS Config `
 - **Support check**: Call `0x00000001 / 0x2C`, `Size = 0`, `hpqBIOSInt4`. Supported if `(data[0] & 0x20) != 0`.
 - **Immediate trigger**: Read 4 bytes via `0x00000001 / 0x2C`, modify `byte[3] = (data[3] | 0x02) & 0x7F`, and write 4 bytes back via `0x00000002 / 0x2C` (`hpqBIOSInt4`).
 
+### 5.9 Desktop 7-Slot Per-Fan Control (`0x20008 / 0x32`)
+
+On HP OMEN desktops (`Win32_SystemEnclosure` desktop chassis or `DESKTOP` / `25L`..`45L` model) where `SystemDesignData[4] & 0x08` (`dt_bios_fan_control`) is `0`:
+
+- **Read live fan slots (`0x20008 / 0x2D`)**: `out[0..6]` returns the 7 fan slots mapped to the 7 nibbles from `0x20008 / 0x2C` (`GetFanType`: `0`=Unsupported, `1`=CPU, `2`=GPU, `3`=Exhaust, `4`=Pump, `5`=Intake, `6`=VRM).
+- **Write per-fan duties (`0x20008 / 0x32`)**:
+  - **Input**: `Size = 128`, `buf[0..6]` set to target duty `0..100` (%), or `0xFF` to leave that fan slot untouched; `buf[7..127] = 0`.
+  - **Output**: `hpqBIOSInt4`.
+
 ---
 
-## 6. CPU Power Limits & Core Current Limit (`PL1`, `PL2`, `PL4`, `IccMax`)
+## 6. CPU Power Limits, Core Current Limit & Load-Line Calibration (`PL1`, `PL2`, `PL4`, `IccMax`, `LLC`)
 
 Check `SystemDesignData[4] & 0x10` (`two_byte_power_limit_supported`) to choose between the 1-byte (`0x29`) and extended 2-byte (`0x37`) commands.
 
@@ -255,6 +273,7 @@ Verified from `PowerControlBase.SetPowerLimit` and `SetPL4`:
 
 - **Input**: `Size = 4`, `hpqBData = {pl2_watts, pl1_watts, pl4_watts, concurrent_tdp}`
   - **Warning on byte order**: `byte[0]` is **PL2** (short burst) and `byte[1]` is **PL1** (sustained), not PL1 then PL2!
+  - **Intel vs AMD quirk**: On Intel platforms, HP forces `byte[0] = 0xFF` (skip PL2 in 1-byte `0x29`). On AMD platforms, `pl2_watts == 0` defaults to `pl1_watts`.
   - Set any field to `0xFF` (`255`) to leave that parameter unchanged.
   - Maximum value per byte is `254` W (`0xFE`).
 - **Output**: `hpqBIOSInt4`
@@ -262,6 +281,7 @@ Verified from `PowerControlBase.SetPowerLimit` and `SetPL4`:
 Examples:
 - Set PL1=65W, PL2=95W only: `{95, 65, 0xFF, 0xFF}`
 - Set PL4=140W only: `{0xFF, 0xFF, 140, 0xFF}`
+- Set Concurrent TDP (TPP)=72W only (verified from `PowerControlBase.SetConcurrentTdp`): `{0xFF, 0xFF, 0xFF, 72}`
 
 ### 6.3 Set Power Limits: 2-Byte Extended Protocol (`0x20008 / 0x37`)
 
@@ -282,6 +302,27 @@ Verified from `PerformanceControlHelper.SetIccMaxByWmi`:
   - `buf[0] = 0x00`, `buf[1] = 0x0F` (subcommand header for `IccMax`)
   - `buf[2..3]`: Current limit in Amps (`uint16` LE, clamped to `60..240 A`)
 - **Output**: `hpqBIOSInt4`
+
+### 6.5 CPU Load-Line Calibration (`0x20008 / 0x36` & `0x37`)
+
+Gated by `SystemDesignData[9]` (`load_line_levels = byte[9] & 0x0F`, `default_load_line = (byte[9] >> 4) & 0x0F`; supported when both are `> 0`). Verified from `PerformanceControlHelper.GetLoadLine` and `SetLoadLine`:
+
+- **Get (`0x20008 / 0x36`)**:
+  - **Input**: `Size = 4`, `{0x00, 0x0D, 0x00, 0x00}`
+  - **Output**: `hpqBIOSInt128`, `data[2]` = current Load-Line level (`1..load_line_levels`)
+- **Set (`0x20008 / 0x37`)**:
+  - **Input**: `Size = 128`, `{0x00, 0x0D, level, 0x00, ...}`
+  - **Output**: `hpqBIOSInt4`
+
+### 6.6 BIOS Memory XMP Certification & Speeds (`0x20008 / 0x18`)
+
+Verified from `DeviceLibSingletonModel.CheckMemoryOCByWMI` and `GetXMPMemorySpeedData`:
+
+- **Input**: `Size = 1`, `{0x00}`
+- **Output**: `hpqBIOSInt128`:
+  - `data[0]`: Active XMP mode index
+  - `data[2]`: `1` = HP-certified XMP memory module detected
+  - `data[3..127]`: Pairs of big-endian `uint16` values (`(data[i] << 8) | data[i + 1]`) listing supported XMP frequencies in MHz (e.g., `0x15 0xE0` = `5600 MHz`; `0x0000` terminates/skips)
 
 ### Safety Clamping Recommendation
 
@@ -322,12 +363,12 @@ Controls Custom TGP (`cTGP`), NVIDIA Dynamic Boost (`PPAB`), D-state power throt
 | `0` | `cTGP` | `0` = Base TGP, `1` = Custom higher TGP enabled |
 | `1` | `PPAB` | `0` = Dynamic Boost off, `1` = NVIDIA Dynamic Boost enabled |
 | `2` | `dState` | `1` (D1, highest performance) .. `5` (D5, lowest GPU power) |
-| `3` | `gps` | Power steering byte (normally `0`; HP `GpuData` uses `75..87` for thermal target variants) |
+| `3` | `gps` | GPU temperature target byte (`87` / `0x57` = 87 C, verified from HP `GpuData.GPS_MAX` and `SetTgpPpabAsync`; always pass `0x57`, not `0`) |
 
-Standard presets:
-- **Minimum**: `{0, 0, 5, 0}`
-- **Medium**: `{1, 0, 1, 0}`
-- **Maximum**: `{1, 1, 1, 0}`
+Standard per-profile settings (verified from `AdaptivePowerControlV1.UpdateTgpPpab`):
+- **Eco / Cool / Quiet**: `{0, 0, 1, 87}` (base TGP, no Dynamic Boost)
+- **Balanced**: `{0, 1, 1, 87}` (base TGP + NVIDIA Dynamic Boost)
+- **Performance / Unleashed**: `{1, 1, 1, 87}` (custom high TGP + NVIDIA Dynamic Boost, followed by `SetConcurrentTdp` via `0x20008 / 0x29` byte[3])
 
 ---
 
@@ -351,13 +392,18 @@ Note: HP's `0x20008 / 0x23` does **not** expose CPU package die temperature. For
 ### 8.2 Thermal Throttling Status (`0x20008 / 0x35`)
 
 - **Input**: `Size = 4`, `{0, 4, 0, 0}`
-- **Output**: `hpqBIOSInt128`, `data[0] != 0` indicates active BIOS thermal throttling.
+- **Output**: `hpqBIOSInt128`, **`data[2] == 1`** (not `data[0]`) indicates active BIOS thermal throttling (verified from `PowerControlBase.GetIsThermalThrottling`).
+- Subcommand `{0, 0, 0, 0}` returns BIOS WMI OC / undervolting capability in `data[2] != 0` (`OmenHsaClient.GetIsSupportOcControl`).
 
-### 8.3 AC Adapter Wattage (`0x00000001 / 0x0F`)
+### 8.3 Smart AC Adapter Status & Wattage (`0x00000001 / 0x0F`)
 
 - **Input**: `Size = 0`, empty buffer
 - **Output**: `hpqBIOSInt4`
-- **Decoding**: If `data[3] != 0xFF`, connected AC adapter wattage = `data[3] * 5` Watts (e.g., `46 * 5 = 230 W`).
+- **Decoding** (verified from `PerformanceControlHelper.GetAdapterStatus` / `IsLowWattage`):
+  - `data[0]`: `SmartAdapterStatus` (`0` = NotSupported, `1` = MeetsRequirement, `2` = BelowRequirement, `3` = BatteryPower, `4` = NotFunctioning, `5` = ConnectedTypeC)
+  - `data[1]`: Bit 7 (`0x80`) = barrel charger supported
+  - `data[2]`: USB-C design wattage (`data[2] * 5` Watts)
+  - `data[3]`: Connected AC adapter wattage (`data[3] * 5` Watts when `data[3] != 0xFF`, e.g., `46 * 5 = 230 W`)
 
 ### 8.4 USB Type-C Power Delivery Scenario (`0x0002000B / 0x01`)
 
