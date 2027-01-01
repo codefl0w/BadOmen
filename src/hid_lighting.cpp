@@ -197,10 +197,16 @@ bool SetLampArrayAutonomous(const HidLightingDevice& dev, bool autonomous, std::
         return false;
     }
 
-    std::vector<uint8_t> report(dev.feature_report_len, 0);
+    uint8_t stack_buf[64]{};
+    std::vector<uint8_t> heap_buf;
+    uint8_t* report = stack_buf;
+    if (dev.feature_report_len > sizeof(stack_buf)) {
+        heap_buf.assign(dev.feature_report_len, 0);
+        report = heap_buf.data();
+    }
     report[0] = dev.report_id_control;
     report[1] = autonomous ? 1 : 0;
-    BOOL ok = HidD_SetFeature(h, report.data(), static_cast<ULONG>(report.size()));
+    BOOL ok = HidD_SetFeature(h, report, static_cast<ULONG>(dev.feature_report_len));
     CloseHandle(h);
     if (!ok) {
         err = L"HidD_SetFeature(LampArrayControlReport) failed.";
@@ -215,18 +221,14 @@ bool SetLampArraySolidColor(
     uint8_t g,
     uint8_t b,
     uint8_t intensity,
-    std::wstring& err) {
+    std::wstring& err,
+    bool take_control) {
     if (!dev.is_lamp_array || dev.lamp_count == 0 || dev.report_id_range == 0 || dev.feature_report_len < 10) {
         err = L"HID LampArray device does not support LampRangeUpdateReport.";
         return false;
     }
 
-    // Take host control (AutonomousMode = 0) if supported.
-    if (dev.report_id_control != 0) {
-        std::wstring ctrl_err;
-        SetLampArrayAutonomous(dev, false, ctrl_err);
-    }
-
+    // Open the HID handle once for both control and color update reports.
     HANDLE h = CreateFileW(
         dev.path.c_str(),
         GENERIC_READ | GENERIC_WRITE,
@@ -240,6 +242,22 @@ bool SetLampArraySolidColor(
         return false;
     }
 
+    uint8_t stack_buf[64]{};
+    std::vector<uint8_t> heap_buf;
+    uint8_t* report = stack_buf;
+    if (dev.feature_report_len > sizeof(stack_buf)) {
+        heap_buf.assign(dev.feature_report_len, 0);
+        report = heap_buf.data();
+    }
+
+    // Take host control (AutonomousMode = 0) on the same handle if supported.
+    if (take_control && dev.report_id_control != 0 && dev.feature_report_len >= 2) {
+        report[0] = dev.report_id_control;
+        report[1] = 0;
+        HidD_SetFeature(h, report, static_cast<ULONG>(dev.feature_report_len));
+        std::memset(report, 0, dev.feature_report_len);
+    }
+
     // USB-IF HID Lighting & Illumination LampRangeUpdateReport layout:
     //   byte 0     : ReportID
     //   byte 1     : LampUpdateFlags (bit 0 = UpdateComplete = 1)
@@ -249,7 +267,6 @@ bool SetLampArraySolidColor(
     //   byte 7     : GreenUpdateChannel
     //   byte 8     : BlueUpdateChannel
     //   byte 9     : IntensityUpdateChannel
-    std::vector<uint8_t> report(dev.feature_report_len, 0);
     uint16_t end_id = static_cast<uint16_t>(dev.lamp_count - 1);
     report[0] = dev.report_id_range;
     report[1] = 0x01;  // LampUpdateComplete
@@ -262,7 +279,7 @@ bool SetLampArraySolidColor(
     report[8] = b;
     report[9] = intensity;
 
-    BOOL ok = HidD_SetFeature(h, report.data(), static_cast<ULONG>(report.size()));
+    BOOL ok = HidD_SetFeature(h, report, static_cast<ULONG>(dev.feature_report_len));
     CloseHandle(h);
     if (!ok) {
         err = L"HidD_SetFeature(LampRangeUpdateReport) failed.";
