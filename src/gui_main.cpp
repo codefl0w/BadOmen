@@ -281,6 +281,7 @@ struct HwCmd {
 
 // Thread-safe snapshot published from HardwareWorker to the UI thread.
 struct SharedSnapshot {
+    uint64_t static_gen = 0;  // Incremented only when sys_info/caps/disp_info/hub_status/external_monitors change.
     bool bios_ready = false;
     SystemInfo sys_info{};
     OmenCapabilities caps{};
@@ -339,6 +340,84 @@ struct SharedSnapshot {
     double working_set_mb = 0.0;
 };
 
+void AssignIfDiff(std::wstring& dst, const std::wstring& src) {
+    if (dst != src) dst = src;
+}
+
+void CopySnapshot(SharedSnapshot& dst, const SharedSnapshot& src) {
+    if (dst.static_gen != src.static_gen) {
+        dst.static_gen = src.static_gen;
+        dst.sys_info = src.sys_info;
+        dst.caps = src.caps;
+        dst.disp_info = src.disp_info;
+        dst.hub_status = src.hub_status;
+        dst.external_monitors = src.external_monitors;
+        dst.monitors_scanned = src.monitors_scanned;
+    }
+    dst.bios_ready = src.bios_ready;
+    dst.tel.cpu_usage_pct = src.tel.cpu_usage_pct;
+    dst.tel.cpu_temp_c = src.tel.cpu_temp_c;
+    dst.tel.ram_used_mb = src.tel.ram_used_mb;
+    dst.tel.ram_total_mb = src.tel.ram_total_mb;
+    dst.tel.ram_load_pct = src.tel.ram_load_pct;
+    dst.tel.on_ac_power = src.tel.on_ac_power;
+    dst.tel.battery_pct = src.tel.battery_pct;
+    dst.tel.battery_charging = src.tel.battery_charging;
+    dst.tel.nv.available = src.tel.nv.available;
+    dst.tel.nv.sleeping = src.tel.nv.sleeping;
+    AssignIfDiff(dst.tel.nv.name, src.tel.nv.name);
+    AssignIfDiff(dst.tel.nv.driver_version, src.tel.nv.driver_version);
+    dst.tel.nv.temp_c = src.tel.nv.temp_c;
+    dst.tel.nv.gpu_util_pct = src.tel.nv.gpu_util_pct;
+    dst.tel.nv.mem_util_pct = src.tel.nv.mem_util_pct;
+    dst.tel.nv.power_watts = src.tel.nv.power_watts;
+    dst.tel.nv.power_limit_watts = src.tel.nv.power_limit_watts;
+    dst.tel.nv.core_clock_mhz = src.tel.nv.core_clock_mhz;
+    dst.tel.nv.mem_clock_mhz = src.tel.nv.mem_clock_mhz;
+    dst.tel.nv.vram_used_mb = src.tel.nv.vram_used_mb;
+    dst.tel.nv.vram_total_mb = src.tel.nv.vram_total_mb;
+    dst.bios_sensors = src.bios_sensors;
+    dst.power_diag = src.power_diag;
+    if (dst.fan_rpms != src.fan_rpms) dst.fan_rpms = src.fan_rpms;
+    dst.win_power = src.win_power;
+    dst.autostart_enabled = src.autostart_enabled;
+    dst.max_fan_on = src.max_fan_on;
+    dst.manual_fan_active = src.manual_fan_active;
+    dst.manual_fan_pct = src.manual_fan_pct;
+    dst.fan_curve_active = src.fan_curve_active;
+    dst.profile_fan_active = src.profile_fan_active;
+    dst.fan_curve_target_pct = src.fan_curve_target_pct;
+    dst.fan_target_rpm = src.fan_target_rpm;
+    dst.fan_idle_mode = src.fan_idle_mode;
+    dst.fan_curve_temp_c = src.fan_curve_temp_c;
+    dst.fan_curve_has_cpu = src.fan_curve_has_cpu;
+    AssignIfDiff(dst.fan_curve_source, src.fan_curve_source);
+    AssignIfDiff(dst.fan_driver_sensor, src.fan_driver_sensor);
+    dst.clean_creek_running = src.clean_creek_running;
+    dst.clean_creek_remaining_sec = src.clean_creek_remaining_sec;
+    dst.effective_profile = src.effective_profile;
+    dst.auto_battery_eco_active = src.auto_battery_eco_active;
+    dst.auto_game_boost_active = src.auto_game_boost_active;
+    AssignIfDiff(dst.auto_active_game, src.auto_active_game);
+    dst.gov_active = src.gov_active;
+    dst.gov_active_pl1 = src.gov_active_pl1;
+    dst.gov_clip_reason = src.gov_clip_reason;
+    dst.gpu_power = src.gpu_power;
+    dst.current_gpu_mode = src.current_gpu_mode;
+    dst.nvapi_queried = src.nvapi_queried;
+    dst.nvapi_fps_ok = src.nvapi_fps_ok;
+    dst.nvapi_max_fps = src.nvapi_max_fps;
+    dst.nvapi_eco_cap_active = src.nvapi_eco_cap_active;
+    dst.nvapi_clocks = src.nvapi_clocks;
+    dst.zone_colors = src.zone_colors;
+    dst.backlight = src.backlight;
+    dst.last_temp_c = src.last_temp_c;
+    dst.hid_dev_count = src.hid_dev_count;
+    dst.has_hid_lamp = src.has_hid_lamp;
+    AssignIfDiff(dst.status_msg, src.status_msg);
+    dst.working_set_mb = src.working_set_mb;
+}
+
 struct AppState {
     HINSTANCE hinst = nullptr;
     HWND hwnd = nullptr;
@@ -347,6 +426,7 @@ struct AppState {
     UINT msg_taskbar_created = 0;
     HICON app_icon = nullptr;
     bool tray_registered = false;
+    std::wstring last_tray_tip;
     bool really_quitting = false;
     bool start_in_tray = false;
 
@@ -386,6 +466,7 @@ struct AppState {
     D2dCanvas hud_canvas{};
     bool hud_canvas_ready = false;
     bool hud_visible = false;
+    std::wstring last_hud_key;
 
     // UI-thread local copy of latest snapshot + user selections
     AppConfig cfg{};
@@ -401,6 +482,7 @@ struct AppState {
     std::atomic<bool> ui_visible{false};
     std::atomic<int> ui_page{0};
     std::atomic<bool> hud_enabled{false};
+    std::atomic<bool> snap_dirty{false};
 
     std::mutex snap_mtx;
     SharedSnapshot shared_snap{};
@@ -526,6 +608,8 @@ void UpdateTrayTooltip(AppState& st) {
         tip += L" \u2022 " + std::wstring(ThermalProfileName(st.cfg.thermal_profile));
     }
 
+    if (tip == st.last_tray_tip) return;
+    st.last_tray_tip = tip;
     wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
@@ -542,6 +626,7 @@ void RegisterTrayIcon(AppState& st) {
     wcscpy_s(nid.szTip, L"BadOmen \u2022 Background Service");
     if (Shell_NotifyIconW(NIM_ADD, &nid)) {
         st.tray_registered = true;
+        st.last_tray_tip.clear();
         UpdateTrayTooltip(st);
     }
 }
@@ -554,6 +639,7 @@ void UnregisterTrayIcon(AppState& st) {
     nid.uID = kTrayIconId;
     Shell_NotifyIconW(NIM_DELETE, &nid);
     st.tray_registered = false;
+    st.last_tray_tip.clear();
 }
 
 void HideToTray(AppState& st) {
@@ -564,8 +650,13 @@ void HideToTray(AppState& st) {
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
 }
 
+void SyncSnapshotToUi(AppState& st);
+
 void ShowFromTray(AppState& st) {
     st.ui_visible.store(true, std::memory_order_relaxed);
+    if (st.snap_dirty.exchange(false, std::memory_order_acq_rel)) {
+        SyncSnapshotToUi(st);
+    }
     if (IsIconic(st.hwnd)) ShowWindow(st.hwnd, SW_RESTORE);
     else ShowWindow(st.hwnd, SW_SHOW);
 
@@ -635,6 +726,7 @@ void HardwareWorkerMain(AppState* st) {
     int hid_lamp_idx = -1;
 
     SharedSnapshot local{};
+    local.static_gen = 1;
     local.zone_colors = st->cfg.zone_colors;
     local.backlight.enabled = st->cfg.backlight_on;
     local.backlight.brightness = st->cfg.backlight_brightness;
@@ -731,6 +823,12 @@ void HardwareWorkerMain(AppState* st) {
     clock::time_point clean_creek_end{};
     clock::time_point next_cc_tick{};
 
+    int last_pub_tip_temp = -999;
+    bool last_pub_tip_gpu = false;
+    RgbEffect last_pub_tip_eff = RgbEffect::Static;
+    ThermalProfile last_pub_tip_prof = ThermalProfile::Unknown;
+    bool has_pub_tip = false;
+
     auto publish = [&](bool post_msg = true) {
         local.effective_profile = current_profile;
         local.auto_battery_eco_active = auto_engine.IsBatteryEcoActive();
@@ -739,10 +837,30 @@ void HardwareWorkerMain(AppState* st) {
         local.working_set_mb = ReadWorkingSetMb();
         {
             std::lock_guard<std::mutex> lk(st->snap_mtx);
-            st->shared_snap = local;
+            CopySnapshot(st->shared_snap, local);
         }
+        bool tip_gpu = (local.tel.nv.available && local.tel.nv.temp_c > 0);
+        int tip_temp = tip_gpu ? local.tel.nv.temp_c : local.bios_sensors.ir_temp_c;
+        bool tip_changed = !has_pub_tip || tip_gpu != last_pub_tip_gpu ||
+                           tip_temp != last_pub_tip_temp ||
+                           anim_cfg.effect != last_pub_tip_eff ||
+                           current_profile != last_pub_tip_prof;
+        last_pub_tip_gpu = tip_gpu;
+        last_pub_tip_temp = tip_temp;
+        last_pub_tip_eff = anim_cfg.effect;
+        last_pub_tip_prof = current_profile;
+        has_pub_tip = true;
+
         if (post_msg && st->hwnd && !st->stop_workers.load(std::memory_order_relaxed)) {
-            PostMessageW(st->hwnd, WM_APP_HW_UPDATE, 0, 0);
+            bool need_ui_wake = st->ui_visible.load(std::memory_order_relaxed) ||
+                                st->hud_enabled.load(std::memory_order_relaxed) ||
+                                tip_changed;
+            if (need_ui_wake) {
+                st->snap_dirty.store(false, std::memory_order_relaxed);
+                PostMessageW(st->hwnd, WM_APP_HW_UPDATE, 0, 0);
+            } else {
+                st->snap_dirty.store(true, std::memory_order_release);
+            }
         }
     };
 
@@ -1132,11 +1250,13 @@ void HardwareWorkerMain(AppState* st) {
             st->shared_anim_frame = local.zone_colors;
         }
         SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+        ++local.static_gen;
         publish(true);
 
         // Defer slower schtasks.exe subprocess queries until after initial UI telemetry is live.
         local.autostart_enabled = IsAutoStartTaskInstalled();
         local.hub_status = QueryOfficialHubStatus();
+        ++local.static_gen;
         SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
         publish(true);
     };
@@ -1183,6 +1303,7 @@ void HardwareWorkerMain(AppState* st) {
             std::wstring err;
             if (SetPrimaryDisplayRefreshRate(act.target_hz, err)) {
                 QueryPrimaryDisplayMode(local.disp_info);
+                ++local.static_gen;
                 acted = true;
             }
         }
@@ -1241,6 +1362,7 @@ void HardwareWorkerMain(AppState* st) {
                 case HwCmdKind::RefreshHubStatus:
                     local.hub_status = QueryOfficialHubStatus();
                     local.autostart_enabled = IsAutoStartTaskInstalled();
+                    ++local.static_gen;
                     dirty_snap = true;
                     break;
 
@@ -1427,6 +1549,7 @@ void HardwareWorkerMain(AppState* st) {
                 case HwCmdKind::PowerSourceChanged:
                     local.tel = PollSystemTelemetry(cpu_sampler, nvml, &acpi_thermal);
                     QueryPrimaryDisplayMode(local.disp_info);
+                    ++local.static_gen;
                     if (!run_automation(false)) {
                         step_fan_curve(true);
                     }
@@ -1437,6 +1560,7 @@ void HardwareWorkerMain(AppState* st) {
                     // Re-sync EC/BIOS states that HP firmware resets across Modern Standby / Sleep.
                     local.tel = PollSystemTelemetry(cpu_sampler, nvml, &acpi_thermal);
                     QueryPrimaryDisplayMode(local.disp_info);
+                    ++local.static_gen;
                     has_last_hw_frame = false;
                     curve_last_lvls.clear();
                     sw_fan_ctrl.Reset();
@@ -1464,11 +1588,13 @@ void HardwareWorkerMain(AppState* st) {
                     if (local.monitors_scanned) {
                         local.external_monitors = EnumerateExternalMonitors();
                     }
+                    ++local.static_gen;
                     dirty_snap = true;
                     break;
 
                 case HwCmdKind::NotifyUserHz:
                     QueryPrimaryDisplayMode(local.disp_info);
+                    ++local.static_gen;
                     auto_engine.NotifyUserHz(cmd.u32_val, local.tel.on_ac_power);
                     dirty_snap = true;
                     break;
@@ -1532,6 +1658,7 @@ void HardwareWorkerMain(AppState* st) {
                         OmenHardware hw(bios);
                         if (hw.SetLoadLine(cmd.value, local.caps.design.load_line_levels, err)) {
                             local.caps.current_load_line = cmd.value;
+                            ++local.static_gen;
                             local.status_msg = L"BIOS CPU Load-Line Calibration set to Level " +
                                                std::to_wstring(cmd.value) + L" / " +
                                                std::to_wstring(local.caps.design.load_line_levels) + L".";
@@ -1656,6 +1783,7 @@ void HardwareWorkerMain(AppState* st) {
                 case HwCmdKind::ScanMonitors:
                     local.external_monitors = EnumerateExternalMonitors();
                     local.monitors_scanned = true;
+                    ++local.static_gen;
                     local.status_msg = local.external_monitors.empty()
                                            ? L"No DDC/CI external monitors detected."
                                            : (L"Detected " + std::to_wstring(local.external_monitors.size()) +
@@ -1667,6 +1795,7 @@ void HardwareWorkerMain(AppState* st) {
                     if (SetExternalMonitorBrightness(cmd.u32_val, cmd.value, err)) {
                         if (cmd.u32_val < local.external_monitors.size()) {
                             local.external_monitors[cmd.u32_val].brightness = cmd.value;
+                            ++local.static_gen;
                         }
                         local.status_msg = L"Monitor brightness set to " + std::to_wstring(cmd.value) + L"%.";
                     } else {
@@ -1679,6 +1808,7 @@ void HardwareWorkerMain(AppState* st) {
                     if (SetExternalMonitorContrast(cmd.u32_val, cmd.value, err)) {
                         if (cmd.u32_val < local.external_monitors.size()) {
                             local.external_monitors[cmd.u32_val].contrast = cmd.value;
+                            ++local.static_gen;
                         }
                         local.status_msg = L"Monitor contrast set to " + std::to_wstring(cmd.value) + L"%.";
                     } else {
@@ -1695,6 +1825,7 @@ void HardwareWorkerMain(AppState* st) {
                             } else if (cmd.value == vcp::kInputSource) {
                                 local.external_monitors[cmd.u32_val].input_code = static_cast<uint8_t>(cmd.vcp_val);
                             }
+                            ++local.static_gen;
                         }
                         local.status_msg = cmd.text.empty() ? L"Monitor setting applied." : cmd.text;
                     } else {
@@ -1838,7 +1969,7 @@ void HardwareWorkerMain(AppState* st) {
                             std::lock_guard<std::mutex> lk(st->snap_mtx);
                             st->gpu_result_ok = ok;
                             st->gpu_result_msg = ok ? L"" : err;
-                            st->shared_snap = local;
+                            CopySnapshot(st->shared_snap, local);
                         }
                         if (st->hwnd) PostMessageW(st->hwnd, WM_APP_GPU_RESULT, 0, 0);
                     }
@@ -1861,6 +1992,7 @@ void HardwareWorkerMain(AppState* st) {
                     bool disable = cmd.flag;
                     bool ok = disable ? DisableOfficialOmenHub(err) : RestoreOfficialOmenHub(err);
                     local.hub_status = QueryOfficialHubStatus();
+                    ++local.static_gen;
                     if (ok) {
                         local.status_msg = disable
                                                ? L"Official OMEN Gaming Hub disabled (cleanly reversible anytime)."
@@ -2533,6 +2665,7 @@ void EnsureHudWindow(AppState& st) {
 
 void HideHud(AppState& st) {
     st.hud_enabled.store(false, std::memory_order_relaxed);
+    st.last_hud_key.clear();
     if (!st.hud_visible) return;
     st.hud_visible = false;
     if (st.hud_hwnd) ShowWindow(st.hud_hwnd, SW_HIDE);
@@ -2576,6 +2709,54 @@ void UpdateVitalsHud(AppState& st) {
     int x_px = (corner == 0 || corner == 2) ? (wa.left + pad_px) : (wa.right - w_px - pad_px);
     int y_px = (corner == 0 || corner == 1) ? (wa.top + pad_px) : (wa.bottom - h_px - pad_px);
 
+    int cpu_i = static_cast<int>(std::round(std::max(0.0, u.tel.cpu_usage_pct)));
+    std::wstring cval = std::to_wstring(cpu_i) + L"%";
+    if (show_cpu_t) cval += L" " + std::to_wstring(u.tel.cpu_temp_c) + L"\u00B0C";
+
+    const wchar_t* g_tag = L"GPU";
+    std::wstring gval;
+    UiColor gcol = palette::Hex(palette::kTextMuted);
+    if (u.tel.nv.available && u.tel.nv.temp_c > 0) {
+        gval = std::to_wstring(u.tel.nv.temp_c) + L"\u00B0C";
+        if (u.tel.nv.power_watts >= 1.0) {
+            gval += L" " + std::to_wstring(static_cast<int>(std::round(u.tel.nv.power_watts))) + L"W";
+        }
+        gcol = palette::FromRgb(TemperatureToColor(u.tel.nv.temp_c));
+    } else if (u.bios_sensors.ir_temp_c > 0) {
+        g_tag = L"SYS";
+        gval = std::to_wstring(u.bios_sensors.ir_temp_c) + L"\u00B0C";
+        gcol = palette::FromRgb(TemperatureToColor(u.bios_sensors.ir_temp_c));
+    } else {
+        gval = L"Idle";
+    }
+
+    std::wstring rval = std::to_wstring(u.tel.ram_load_pct) + L"%";
+    std::wstring fval = show_fan ? std::to_wstring(max_rpm) : L"";
+    UiColor fcol = u.max_fan_on ? palette::Hex(palette::kAccentGlow)
+                                : (u.fan_curve_active ? palette::Hex(palette::kAmber)
+                                                      : palette::Hex(palette::kGreen));
+
+    // Active profile pill badge on right edge
+    const wchar_t* ptag = L"BAL";
+    UiColor pcol = palette::Hex(palette::kCyan);
+    switch (st.cfg.thermal_profile) {
+        case ThermalProfile::Eco:         ptag = L"ECO";  pcol = palette::Hex(palette::kGreen); break;
+        case ThermalProfile::Cool:        ptag = L"COOL"; pcol = palette::Hex(palette::kCyan); break;
+        case ThermalProfile::Performance: ptag = L"PERF"; pcol = palette::Hex(palette::kAmber); break;
+        case ThermalProfile::Unleashed:   ptag = L"UNL";  pcol = palette::Hex(palette::kAccentGlow); break;
+        default: break;
+    }
+
+    std::wstring hud_key = cval + L"|" + g_tag + gval + L"|" + rval + L"|" + fval +
+                           (u.max_fan_on ? L"M" : (u.fan_curve_active ? L"C" : L"A")) +
+                           L"|" + ptag + L"|" + std::to_wstring(corner) +
+                           L"|" + std::to_wstring(st.hud_dpi) + L"|" +
+                           std::to_wstring(x_px) + L"," + std::to_wstring(y_px);
+    if (st.hud_visible && hud_key == st.last_hud_key) {
+        return;
+    }
+    st.last_hud_key = std::move(hud_key);
+
     if (!st.hud_canvas.BeginFrameOffscreen(w_px, h_px, static_cast<float>(st.hud_dpi))) return;
     auto& c = st.hud_canvas;
     c.Clear({0.0f, 0.0f, 0.0f, 0.0f});
@@ -2598,44 +2779,13 @@ void UpdateVitalsHud(AppState& st) {
         cx += width;
     };
 
-    int cpu_i = static_cast<int>(std::round(std::max(0.0, u.tel.cpu_usage_pct)));
-    std::wstring cval = std::to_wstring(cpu_i) + L"%";
-    if (show_cpu_t) cval += L" " + std::to_wstring(u.tel.cpu_temp_c) + L"\u00B0C";
     draw_metric(L"CPU", cval,
                 show_cpu_t ? palette::FromRgb(TemperatureToColor(u.tel.cpu_temp_c)) : palette::Hex(palette::kCyan),
                 show_cpu_t ? 100.0f : 66.0f);
-
-    if (u.tel.nv.available && u.tel.nv.temp_c > 0) {
-        std::wstring gval = std::to_wstring(u.tel.nv.temp_c) + L"\u00B0C";
-        if (u.tel.nv.power_watts >= 1.0) {
-            gval += L" " + std::to_wstring(static_cast<int>(std::round(u.tel.nv.power_watts))) + L"W";
-        }
-        draw_metric(L"GPU", gval, palette::FromRgb(TemperatureToColor(u.tel.nv.temp_c)), 104.0f);
-    } else if (u.bios_sensors.ir_temp_c > 0) {
-        draw_metric(L"SYS", std::to_wstring(u.bios_sensors.ir_temp_c) + L"\u00B0C",
-                    palette::FromRgb(TemperatureToColor(u.bios_sensors.ir_temp_c)), 104.0f);
-    } else {
-        draw_metric(L"GPU", L"Idle", palette::Hex(palette::kTextMuted), 104.0f);
-    }
-
-    draw_metric(L"RAM", std::to_wstring(u.tel.ram_load_pct) + L"%", palette::Hex(0xC084FC), 68.0f);
-
+    draw_metric(g_tag, gval, gcol, 104.0f);
+    draw_metric(L"RAM", rval, palette::Hex(0xC084FC), 68.0f);
     if (show_fan) {
-        UiColor fcol = u.max_fan_on ? palette::Hex(palette::kAccentGlow)
-                                    : (u.fan_curve_active ? palette::Hex(palette::kAmber)
-                                                          : palette::Hex(palette::kGreen));
-        draw_metric(L"FAN", std::to_wstring(max_rpm), fcol, 78.0f);
-    }
-
-    // Active profile pill badge on right edge
-    const wchar_t* ptag = L"BAL";
-    UiColor pcol = palette::Hex(palette::kCyan);
-    switch (st.cfg.thermal_profile) {
-        case ThermalProfile::Eco:         ptag = L"ECO";  pcol = palette::Hex(palette::kGreen); break;
-        case ThermalProfile::Cool:        ptag = L"COOL"; pcol = palette::Hex(palette::kCyan); break;
-        case ThermalProfile::Performance: ptag = L"PERF"; pcol = palette::Hex(palette::kAmber); break;
-        case ThermalProfile::Unleashed:   ptag = L"UNL";  pcol = palette::Hex(palette::kAccentGlow); break;
-        default: break;
+        draw_metric(L"FAN", fval, fcol, 78.0f);
     }
     UiRect badge = MakeRect(W - 62.0f, 7.0f, W - 10.0f, H - 7.0f);
     c.FillRoundRect(badge, 6.0f, {pcol.r, pcol.g, pcol.b, 0.22f});
@@ -4590,7 +4740,6 @@ void RenderFrame(AppState& st, HDC paint_dc) {
     else if (st.active_page == 6) RenderPageSettings(st, x0, x1);
     else RenderPageAbout(st, x0, x1);
 
-    st.ui.working_set_mb = ReadWorkingSetMb();
     st.canvas.DrawTextStr(st.ui.status_msg, MakeRect(x0, H - 26.0f, x1 - 110.0f, H - 6.0f),
                           FontRole::Small, palette::Hex(palette::kTextMuted));
     std::wstring mem = L"RAM " + FormatFloat1(st.ui.working_set_mb) + L" MB";
@@ -5189,6 +5338,44 @@ void HandleClick(AppState& st, int id, float dip_x, float dip_y) {
     if (id == ID_ABOUT_EMAIL)    { open_url(L"mailto:fl0w_dev@protonmail.com", L"Proton Mail"); return; }
 }
 
+void SyncSnapshotToUi(AppState& st) {
+    uint8_t saved_fan_pct = st.ui.manual_fan_pct;
+    uint8_t saved_bright = st.ui.backlight.brightness;
+    int mon_sel = st.selected_mon_idx;
+    uint32_t saved_mon_b = 0;
+    uint32_t saved_mon_c = 0;
+    bool has_saved_mon = (mon_sel >= 0 && static_cast<size_t>(mon_sel) < st.ui.external_monitors.size());
+    if (has_saved_mon) {
+        saved_mon_b = st.ui.external_monitors[static_cast<size_t>(mon_sel)].brightness;
+        saved_mon_c = st.ui.external_monitors[static_cast<size_t>(mon_sel)].contrast;
+    }
+    {
+        std::lock_guard<std::mutex> lk(st.snap_mtx);
+        CopySnapshot(st.ui, st.shared_snap);
+        if (st.anim_cfg.effect == RgbEffect::Static) {
+            st.displayed_colors = st.ui.zone_colors;
+        }
+    }
+    if (st.ui.bios_ready && st.ui.effective_profile != ThermalProfile::Unknown) {
+        st.cfg.thermal_profile = st.ui.effective_profile;
+    }
+    // Preserve live slider thumb position if user is actively dragging it
+    if (st.dragging_slider_id == ID_SLIDER_FAN) st.ui.manual_fan_pct = saved_fan_pct;
+    if (st.dragging_slider_id == ID_SLIDER_BRIGHT) st.ui.backlight.brightness = saved_bright;
+    if (has_saved_mon && static_cast<size_t>(mon_sel) < st.ui.external_monitors.size()) {
+        if (st.dragging_slider_id == ID_SLIDER_MON_BRIGHT) {
+            st.ui.external_monitors[static_cast<size_t>(mon_sel)].brightness = saved_mon_b;
+        }
+        if (st.dragging_slider_id == ID_SLIDER_MON_CONTRAST) {
+            st.ui.external_monitors[static_cast<size_t>(mon_sel)].contrast = saved_mon_c;
+        }
+    }
+    if (!st.gpu_selection_initialized && st.ui.current_gpu_mode != GpuMode::Unknown) {
+        st.selected_gpu_mode = st.ui.current_gpu_mode;
+        st.gpu_selection_initialized = true;
+    }
+}
+
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = reinterpret_cast<AppState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
@@ -5397,41 +5584,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_APP_HW_UPDATE: {
             if (st) {
-                uint8_t saved_fan_pct = st->ui.manual_fan_pct;
-                uint8_t saved_bright = st->ui.backlight.brightness;
-                int mon_sel = st->selected_mon_idx;
-                uint32_t saved_mon_b = 0;
-                uint32_t saved_mon_c = 0;
-                bool has_saved_mon = (mon_sel >= 0 && static_cast<size_t>(mon_sel) < st->ui.external_monitors.size());
-                if (has_saved_mon) {
-                    saved_mon_b = st->ui.external_monitors[static_cast<size_t>(mon_sel)].brightness;
-                    saved_mon_c = st->ui.external_monitors[static_cast<size_t>(mon_sel)].contrast;
-                }
-                {
-                    std::lock_guard<std::mutex> lk(st->snap_mtx);
-                    st->ui = st->shared_snap;
-                    if (st->anim_cfg.effect == RgbEffect::Static) {
-                        st->displayed_colors = st->ui.zone_colors;
-                    }
-                }
-                if (st->ui.bios_ready && st->ui.effective_profile != ThermalProfile::Unknown) {
-                    st->cfg.thermal_profile = st->ui.effective_profile;
-                }
-                // Preserve live slider thumb position if user is actively dragging it
-                if (st->dragging_slider_id == ID_SLIDER_FAN) st->ui.manual_fan_pct = saved_fan_pct;
-                if (st->dragging_slider_id == ID_SLIDER_BRIGHT) st->ui.backlight.brightness = saved_bright;
-                if (has_saved_mon && static_cast<size_t>(mon_sel) < st->ui.external_monitors.size()) {
-                    if (st->dragging_slider_id == ID_SLIDER_MON_BRIGHT) {
-                        st->ui.external_monitors[static_cast<size_t>(mon_sel)].brightness = saved_mon_b;
-                    }
-                    if (st->dragging_slider_id == ID_SLIDER_MON_CONTRAST) {
-                        st->ui.external_monitors[static_cast<size_t>(mon_sel)].contrast = saved_mon_c;
-                    }
-                }
-                if (!st->gpu_selection_initialized && st->ui.current_gpu_mode != GpuMode::Unknown) {
-                    st->selected_gpu_mode = st->ui.current_gpu_mode;
-                    st->gpu_selection_initialized = true;
-                }
+                SyncSnapshotToUi(*st);
                 UpdateTrayTooltip(*st);
                 if (st->cfg.vitals_hud_enabled) UpdateVitalsHud(*st);
                 RequestRepaint(*st);
@@ -5480,7 +5633,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     std::lock_guard<std::mutex> lk(st->snap_mtx);
                     ok = st->gpu_result_ok;
                     err = st->gpu_result_msg;
-                    st->ui = st->shared_snap;
+                    CopySnapshot(st->ui, st->shared_snap);
                 }
                 RequestRepaint(*st);
                 if (!ok) {
