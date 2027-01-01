@@ -36,7 +36,8 @@ bool SetLampArraySolidColor(
     uint8_t g,
     uint8_t b,
     uint8_t intensity,
-    std::wstring& err);
+    std::wstring& err,
+    bool take_control = true);
 
 // Releases autonomous mode on a LampArray device (returns control to firmware/Windows).
 bool SetLampArrayAutonomous(const HidLightingDevice& dev, bool autonomous, std::wstring& err);

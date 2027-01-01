@@ -25,6 +25,7 @@ constexpr float kPi = 3.14159265358979323846f;
 
 ULONG_PTR g_gdiplus_token = 0;
 int g_gdiplus_refs = 0;
+Gdiplus::Font* g_shared_fonts[9]{};
 
 bool AcquireGdiplus() {
     if (g_gdiplus_refs == 0) {
@@ -37,8 +38,38 @@ bool AcquireGdiplus() {
     return true;
 }
 
+void EnsureSharedFonts() {
+    if (g_shared_fonts[0]) return;
+    auto make_font = [&](FontRole role, const wchar_t* family, float px_size, int style) {
+        Gdiplus::FontFamily ff(family);
+        if (ff.GetLastStatus() != Gdiplus::Ok) {
+            Gdiplus::FontFamily fallback(role == FontRole::Mono ? L"Consolas" : L"Segoe UI");
+            g_shared_fonts[static_cast<size_t>(role)] =
+                new Gdiplus::Font(&fallback, px_size, style, Gdiplus::UnitPixel);
+        } else {
+            g_shared_fonts[static_cast<size_t>(role)] =
+                new Gdiplus::Font(&ff, px_size, style, Gdiplus::UnitPixel);
+        }
+    };
+
+    const wchar_t* ui_font = L"Segoe UI";
+    make_font(FontRole::Brand,      ui_font, 19.0f, Gdiplus::FontStyleBold);
+    make_font(FontRole::PageTitle,  ui_font, 20.5f, Gdiplus::FontStyleBold);
+    make_font(FontRole::Section,    ui_font, 11.0f, Gdiplus::FontStyleBold);
+    make_font(FontRole::Body,       ui_font, 13.0f, Gdiplus::FontStyleRegular);
+    make_font(FontRole::BodyBold,   ui_font, 13.0f, Gdiplus::FontStyleBold);
+    make_font(FontRole::Small,      ui_font, 11.5f, Gdiplus::FontStyleRegular);
+    make_font(FontRole::SmallBold,  ui_font, 11.5f, Gdiplus::FontStyleBold);
+    make_font(FontRole::GaugeValue, ui_font, 20.0f, Gdiplus::FontStyleBold);
+    make_font(FontRole::Mono,       L"Cascadia Mono", 11.5f, Gdiplus::FontStyleRegular);
+}
+
 void ReleaseGdiplus() {
     if (g_gdiplus_refs > 0 && --g_gdiplus_refs == 0) {
+        for (auto*& f : g_shared_fonts) {
+            delete f;
+            f = nullptr;
+        }
         Gdiplus::GdiplusShutdown(g_gdiplus_token);
         g_gdiplus_token = 0;
     }
@@ -89,18 +120,37 @@ struct D2dCanvas::Impl {
     HDC paint_dc = nullptr;
     Gdiplus::Bitmap* gp_bmp = nullptr;
     Gdiplus::Graphics* gfx = nullptr;
-    Gdiplus::Font* fonts[9]{};
+    // Reusable drawing primitives eliminate hundreds of per-frame GDI+ heap allocations.
+    Gdiplus::SolidBrush* brush = nullptr;
+    Gdiplus::Pen* pen = nullptr;
+    Gdiplus::GraphicsPath* path = nullptr;
+    Gdiplus::StringFormat* str_fmt = nullptr;
 
     ~Impl() {
         DiscardSurface();
-        for (auto*& f : fonts) {
-            delete f;
-            f = nullptr;
-        }
+        delete str_fmt;
+        str_fmt = nullptr;
+        delete path;
+        path = nullptr;
+        delete pen;
+        pen = nullptr;
+        delete brush;
+        brush = nullptr;
         if (gdiplus_owned) {
             ReleaseGdiplus();
             gdiplus_owned = false;
         }
+    }
+
+    Gdiplus::SolidBrush* Brush(UiColor col) {
+        brush->SetColor(ToGpColor(col));
+        return brush;
+    }
+
+    Gdiplus::Pen* StrokePen(UiColor col, float width) {
+        pen->SetColor(ToGpColor(col));
+        pen->SetWidth(width);
+        return pen;
     }
 
     void DiscardSurface() {
@@ -176,29 +226,17 @@ bool D2dCanvas::Initialize() {
 
     impl_ = new Impl();
     impl_->gdiplus_owned = true;
+    EnsureSharedFonts();
 
-    auto make_font = [&](FontRole role, const wchar_t* family, float px_size, int style) {
-        Gdiplus::FontFamily ff(family);
-        if (ff.GetLastStatus() != Gdiplus::Ok) {
-            Gdiplus::FontFamily fallback(role == FontRole::Mono ? L"Consolas" : L"Segoe UI");
-            impl_->fonts[static_cast<size_t>(role)] =
-                new Gdiplus::Font(&fallback, px_size, style, Gdiplus::UnitPixel);
-        } else {
-            impl_->fonts[static_cast<size_t>(role)] =
-                new Gdiplus::Font(&ff, px_size, style, Gdiplus::UnitPixel);
-        }
-    };
-
-    const wchar_t* ui_font = L"Segoe UI";
-    make_font(FontRole::Brand,      ui_font, 19.0f, Gdiplus::FontStyleBold);
-    make_font(FontRole::PageTitle,  ui_font, 20.5f, Gdiplus::FontStyleBold);
-    make_font(FontRole::Section,    ui_font, 11.0f, Gdiplus::FontStyleBold);
-    make_font(FontRole::Body,       ui_font, 13.0f, Gdiplus::FontStyleRegular);
-    make_font(FontRole::BodyBold,   ui_font, 13.0f, Gdiplus::FontStyleBold);
-    make_font(FontRole::Small,      ui_font, 11.5f, Gdiplus::FontStyleRegular);
-    make_font(FontRole::SmallBold,  ui_font, 11.5f, Gdiplus::FontStyleBold);
-    make_font(FontRole::GaugeValue, ui_font, 20.0f, Gdiplus::FontStyleBold);
-    make_font(FontRole::Mono,       L"Cascadia Mono", 11.5f, Gdiplus::FontStyleRegular);
+    impl_->brush = new Gdiplus::SolidBrush(Gdiplus::Color(255, 255, 255, 255));
+    impl_->pen = new Gdiplus::Pen(Gdiplus::Color(255, 255, 255, 255), 1.0f);
+    impl_->path = new Gdiplus::GraphicsPath();
+    impl_->str_fmt = new Gdiplus::StringFormat(Gdiplus::StringFormat::GenericTypographic());
+    impl_->str_fmt->SetFormatFlags(
+        impl_->str_fmt->GetFormatFlags() |
+        Gdiplus::StringFormatFlagsNoWrap |
+        Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+    impl_->str_fmt->SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
     return true;
 }
 
@@ -295,32 +333,27 @@ void D2dCanvas::Clear(UiColor col) {
 }
 
 void D2dCanvas::FillRect(const UiRect& r, UiColor col) {
-    Gdiplus::SolidBrush br(ToGpColor(col));
-    impl_->gfx->FillRectangle(&br, r.left, r.top, r.right - r.left, r.bottom - r.top);
+    impl_->gfx->FillRectangle(impl_->Brush(col), r.left, r.top, r.right - r.left, r.bottom - r.top);
 }
 
 void D2dCanvas::FillRoundRect(const UiRect& r, float radius, UiColor col) {
-    Gdiplus::GraphicsPath path;
-    AddRoundRectPath(path, r, radius);
-    Gdiplus::SolidBrush br(ToGpColor(col));
-    impl_->gfx->FillPath(&br, &path);
+    impl_->path->Reset();
+    AddRoundRectPath(*impl_->path, r, radius);
+    impl_->gfx->FillPath(impl_->Brush(col), impl_->path);
 }
 
 void D2dCanvas::StrokeRoundRect(const UiRect& r, float radius, UiColor col, float width) {
-    Gdiplus::GraphicsPath path;
-    AddRoundRectPath(path, r, radius);
-    Gdiplus::Pen pen(ToGpColor(col), width);
-    impl_->gfx->DrawPath(&pen, &path);
+    impl_->path->Reset();
+    AddRoundRectPath(*impl_->path, r, radius);
+    impl_->gfx->DrawPath(impl_->StrokePen(col, width), impl_->path);
 }
 
 void D2dCanvas::DrawLine(float x1, float y1, float x2, float y2, UiColor col, float width) {
-    Gdiplus::Pen pen(ToGpColor(col), width);
-    impl_->gfx->DrawLine(&pen, x1, y1, x2, y2);
+    impl_->gfx->DrawLine(impl_->StrokePen(col, width), x1, y1, x2, y2);
 }
 
 void D2dCanvas::FillCircle(float cx, float cy, float radius, UiColor col) {
-    Gdiplus::SolidBrush br(ToGpColor(col));
-    impl_->gfx->FillEllipse(&br, cx - radius, cy - radius, radius * 2.0f, radius * 2.0f);
+    impl_->gfx->FillEllipse(impl_->Brush(col), cx - radius, cy - radius, radius * 2.0f, radius * 2.0f);
 }
 
 void D2dCanvas::DrawTextStr(
@@ -330,24 +363,20 @@ void D2dCanvas::DrawTextStr(
     UiColor col,
     TextAlign align,
     VAlign valign) {
-    Gdiplus::Font* font = impl_->fonts[static_cast<size_t>(role)];
+    Gdiplus::Font* font = g_shared_fonts[static_cast<size_t>(role)];
     if (!font || text.empty()) return;
 
-    Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
-    fmt.SetFormatFlags(fmt.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
-    fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    auto* fmt = impl_->str_fmt;
+    if (align == TextAlign::Center) fmt->SetAlignment(Gdiplus::StringAlignmentCenter);
+    else if (align == TextAlign::Trailing) fmt->SetAlignment(Gdiplus::StringAlignmentFar);
+    else fmt->SetAlignment(Gdiplus::StringAlignmentNear);
 
-    if (align == TextAlign::Center) fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
-    else if (align == TextAlign::Trailing) fmt.SetAlignment(Gdiplus::StringAlignmentFar);
-    else fmt.SetAlignment(Gdiplus::StringAlignmentNear);
+    if (valign == VAlign::Top) fmt->SetLineAlignment(Gdiplus::StringAlignmentNear);
+    else if (valign == VAlign::Bottom) fmt->SetLineAlignment(Gdiplus::StringAlignmentFar);
+    else fmt->SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
-    if (valign == VAlign::Top) fmt.SetLineAlignment(Gdiplus::StringAlignmentNear);
-    else if (valign == VAlign::Bottom) fmt.SetLineAlignment(Gdiplus::StringAlignmentFar);
-    else fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-
-    Gdiplus::SolidBrush br(ToGpColor(col));
     Gdiplus::RectF layout(r.left, r.top, std::max(0.0f, r.right - r.left), std::max(0.0f, r.bottom - r.top));
-    impl_->gfx->DrawString(text.c_str(), static_cast<INT>(text.size()), font, layout, &fmt, &br);
+    impl_->gfx->DrawString(text.c_str(), static_cast<INT>(text.size()), font, layout, fmt, impl_->Brush(col));
 }
 
 void D2dCanvas::DrawOmenDiamond(float cx, float cy, float half_size) {
@@ -371,8 +400,7 @@ void D2dCanvas::DrawOmenDiamond(float cx, float cy, float half_size) {
         {cx, cy + inner},
         {cx - inner, cy},
     };
-    Gdiplus::SolidBrush dark(ToGpColor(palette::Hex(palette::kBgSidebar)));
-    impl_->gfx->FillPolygon(&dark, hole, 4);
+    impl_->gfx->FillPolygon(impl_->Brush(palette::Hex(palette::kBgSidebar)), hole, 4);
 }
 
 void D2dCanvas::DrawCard(const UiRect& r, const std::wstring& title) {
@@ -414,8 +442,7 @@ void D2dCanvas::DrawNavItem(
             }
         }
     } else if (icon_kind == 1) {
-        Gdiplus::Pen pen(ToGpColor(ic), 1.6f);
-        impl_->gfx->DrawEllipse(&pen, cx - 6.5f, cy - 6.5f, 13.0f, 13.0f);
+        impl_->gfx->DrawEllipse(impl_->StrokePen(ic, 1.6f), cx - 6.5f, cy - 6.5f, 13.0f, 13.0f);
         FillCircle(cx, cy, 2.0f, ic);
         DrawLine(cx, cy - 6.0f, cx, cy - 2.0f, ic, 1.5f);
         DrawLine(cx, cy + 2.0f, cx, cy + 6.0f, ic, 1.5f);
@@ -447,17 +474,14 @@ void D2dCanvas::DrawNavItem(
             {cx + 5.2f, cy - 1.0f},
             {cx + 0.2f, cy - 1.0f},
         };
-        Gdiplus::SolidBrush br(ToGpColor(ic));
-        impl_->gfx->FillPolygon(&br, bolt, 6);
+        impl_->gfx->FillPolygon(impl_->Brush(ic), bolt, 6);
     } else if (icon_kind == 7) {
         // Info circle (i) icon for About
-        Gdiplus::Pen pen(ToGpColor(ic), 1.6f);
-        impl_->gfx->DrawEllipse(&pen, cx - 6.8f, cy - 6.8f, 13.6f, 13.6f);
+        impl_->gfx->DrawEllipse(impl_->StrokePen(ic, 1.6f), cx - 6.8f, cy - 6.8f, 13.6f, 13.6f);
         FillCircle(cx, cy - 3.0f, 1.2f, ic);
         DrawLine(cx, cy - 0.5f, cx, cy + 4.2f, ic, 1.8f);
     } else {
-        Gdiplus::Pen pen(ToGpColor(ic), 1.7f);
-        impl_->gfx->DrawEllipse(&pen, cx - 4.8f, cy - 4.8f, 9.6f, 9.6f);
+        impl_->gfx->DrawEllipse(impl_->StrokePen(ic, 1.7f), cx - 4.8f, cy - 4.8f, 9.6f, 9.6f);
         FillCircle(cx, cy, 1.6f, ic);
         for (int t = 0; t < 6; ++t) {
             float a = static_cast<float>(t) * (kPi / 3.0f);
@@ -594,8 +618,7 @@ void D2dCanvas::DrawSlider(
     }
     float tr = dragging ? 7.5f : 6.5f;
     FillCircle(knob_x, cy, tr, enabled ? palette::Hex(0xFFFFFF) : palette::Hex(0x64748B));
-    Gdiplus::Pen ring(ToGpColor(active_c), 1.8f);
-    impl_->gfx->DrawEllipse(&ring, knob_x - tr, cy - tr, tr * 2.0f, tr * 2.0f);
+    impl_->gfx->DrawEllipse(impl_->StrokePen(active_c, 1.8f), knob_x - tr, cy - tr, tr * 2.0f, tr * 2.0f);
 }
 
 void D2dCanvas::DrawArcGauge(
@@ -690,33 +713,34 @@ UiRect D2dCanvas::DrawFanCurveEditor(
                     FontRole::Small, palette::Hex(palette::kTextDim), TextAlign::Center);
     }
 
-    // Build curve polyline across full X domain [30 C .. 95 C]
-    std::vector<Gdiplus::PointF> curve_pts;
-    curve_pts.reserve(kFanCurvePointCount + 2);
-    curve_pts.push_back({plot.left, map_y(static_cast<float>(pts[0].fan_pct))});
+    // Build curve polyline across full X domain [30 C .. 95 C] on the stack (zero heap alloc)
+    Gdiplus::PointF curve_pts[kFanCurvePointCount + 2];
+    size_t n_curve = 0;
+    curve_pts[n_curve++] = {plot.left, map_y(static_cast<float>(pts[0].fan_pct))};
     for (size_t i = 0; i < kFanCurvePointCount; ++i) {
-        curve_pts.push_back({map_x(static_cast<float>(pts[i].temp_c)), map_y(static_cast<float>(pts[i].fan_pct))});
+        curve_pts[n_curve++] = {map_x(static_cast<float>(pts[i].temp_c)), map_y(static_cast<float>(pts[i].fan_pct))};
     }
-    curve_pts.push_back({plot.right, map_y(static_cast<float>(pts[kFanCurvePointCount - 1].fan_pct))});
+    curve_pts[n_curve++] = {plot.right, map_y(static_cast<float>(pts[kFanCurvePointCount - 1].fan_pct))};
 
     UiColor line_col = !enabled ? palette::Hex(0x4B5563)
                                 : (active ? palette::Hex(palette::kAccentGlow) : palette::Hex(palette::kCyan));
 
     // Soft shaded fill beneath curve
-    std::vector<Gdiplus::PointF> fill_poly = curve_pts;
-    fill_poly.push_back({plot.right, plot.bottom});
-    fill_poly.push_back({plot.left, plot.bottom});
+    Gdiplus::PointF fill_poly[kFanCurvePointCount + 4];
+    for (size_t i = 0; i < n_curve; ++i) fill_poly[i] = curve_pts[i];
+    fill_poly[n_curve] = {plot.right, plot.bottom};
+    fill_poly[n_curve + 1] = {plot.left, plot.bottom};
     Gdiplus::LinearGradientBrush area_br(
         Gdiplus::PointF(plot.left, plot.top),
         Gdiplus::PointF(plot.left, plot.bottom),
         ToGpColor({line_col.r, line_col.g, line_col.b, active ? 0.28f : 0.16f}),
         ToGpColor({line_col.r, line_col.g, line_col.b, 0.02f}));
-    impl_->gfx->FillPolygon(&area_br, fill_poly.data(), static_cast<INT>(fill_poly.size()));
+    impl_->gfx->FillPolygon(&area_br, fill_poly, static_cast<INT>(n_curve + 2));
 
     // Curve stroke
     Gdiplus::Pen curve_pen(ToGpColor(line_col), 2.1f);
     curve_pen.SetLineJoin(Gdiplus::LineJoinRound);
-    impl_->gfx->DrawLines(&curve_pen, curve_pts.data(), static_cast<INT>(curve_pts.size()));
+    impl_->gfx->DrawLines(&curve_pen, curve_pts, static_cast<INT>(n_curve));
 
     // Live temperature indicator line & glowing marker
     if (live_temp_c > 0 && live_temp_c < 120) {
@@ -749,8 +773,7 @@ UiRect D2dCanvas::DrawFanCurveEditor(
         }
         float nr = is_drag ? 5.6f : (is_hov ? 5.2f : 4.2f);
         FillCircle(px, py, nr, enabled ? palette::Hex(0xFFFFFF) : palette::Hex(0x64748B));
-        Gdiplus::Pen ring(ToGpColor(line_col), 1.8f);
-        impl_->gfx->DrawEllipse(&ring, px - nr, py - nr, nr * 2.0f, nr * 2.0f);
+        impl_->gfx->DrawEllipse(impl_->StrokePen(line_col, 1.8f), px - nr, py - nr, nr * 2.0f, nr * 2.0f);
     }
 
     // Crisp floating tooltip on hovered or actively dragged control point

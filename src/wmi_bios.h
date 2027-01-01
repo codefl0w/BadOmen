@@ -155,6 +155,8 @@ private:
     IWbemClassObject* cls_bintm_ = nullptr;
     IWbemClassObject* cls_datain_ = nullptr;
     IWbemClassObject* in_params_def_[5]{};  // cached method signatures for 0, 4, 128, 1024, 4096
+    wchar_t* bstr_methods_[5]{};            // cached BSTR method names (avoid per-call SysAllocString)
+    wchar_t* bstr_path_ = nullptr;          // cached BSTR instance __RELPATH
     std::wstring instance_path_;
     bool connected_ = false;
 };
