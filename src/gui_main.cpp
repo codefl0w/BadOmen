@@ -767,6 +767,7 @@ void HardwareWorkerMain(AppState* st) {
     // Lazy dynamic NVAPI controller (Eco 60 FPS cap + opt-in P0 GPU clock offsets)
     NvApiController nvapi;
     GpuTuningConfig gpu_tuning = st->cfg.gpu_tuning;
+    bool pending_eco_fps_sync = false;
     local.nvapi_eco_cap_active = gpu_tuning.eco_fps_cap_active;
 
     auto persist_eco_fps_state = [&]() {
@@ -778,7 +779,16 @@ void HardwareWorkerMain(AppState* st) {
     };
 
     auto sync_eco_fps_cap = [&](ThermalProfile prof) {
-        if (!gpu_tuning.eco_fps_cap_enabled && !gpu_tuning.eco_fps_cap_active) return;
+        if (!gpu_tuning.eco_fps_cap_enabled && !gpu_tuning.eco_fps_cap_active) {
+            pending_eco_fps_sync = false;
+            return;
+        }
+        // Never wake a Hybrid/Optimus dGPU sleeping in Runtime D3cold via NvAPI_Initialize/DRS.
+        if (local.tel.nv.sleeping && !local.tel.nv.available) {
+            pending_eco_fps_sync = true;
+            return;
+        }
+        pending_eco_fps_sync = false;
         std::wstring nerr;
         if (gpu_tuning.eco_fps_cap_enabled && prof == ThermalProfile::Eco) {
             if (!gpu_tuning.eco_fps_cap_active) {
@@ -1330,7 +1340,7 @@ void HardwareWorkerMain(AppState* st) {
             std::unique_lock<std::mutex> lk(st->cmd_mtx);
             if (st->cmd_queue.empty()) {
                 auto wake_at = next_telemetry;
-                if (anim_cfg.effect != RgbEffect::Static && next_anim < wake_at) {
+                if (anim_cfg.effect != RgbEffect::Static && local.backlight.enabled && next_anim < wake_at) {
                     wake_at = next_anim;
                 }
                 if ((local.manual_fan_active || local.fan_curve_active || local.profile_fan_active) &&
@@ -1368,8 +1378,13 @@ void HardwareWorkerMain(AppState* st) {
 
                 case HwCmdKind::RefreshBacklight:
                     if (local.bios_ready) {
+                        bool was_on = local.backlight.enabled;
                         OmenHardware hw(bios);
                         hw.GetBacklight(local.backlight, err);
+                        if (!was_on && local.backlight.enabled) {
+                            has_last_hw_frame = false;
+                            next_anim = clock::now();
+                        }
                         dirty_snap = true;
                     }
                     break;
@@ -1895,6 +1910,7 @@ void HardwareWorkerMain(AppState* st) {
 
                 case HwCmdKind::SetBacklight: {
                     bool target = cmd.flag;
+                    bool was_on = local.backlight.enabled;
                     uint8_t lvl = local.backlight.brightness == 0 ? 100 : local.backlight.brightness;
                     if (local.bios_ready && local.caps.wmi_backlight_supported) {
                         OmenHardware hw(bios);
@@ -1906,6 +1922,10 @@ void HardwareWorkerMain(AppState* st) {
                     }
                     local.backlight.enabled = target;
                     if (target && local.backlight.brightness == 0) local.backlight.brightness = lvl;
+                    if (!was_on && target) {
+                        has_last_hw_frame = false;
+                        next_anim = clock::now();
+                    }
                     local.status_msg = target ? L"Keyboard backlight ON." : L"Keyboard backlight OFF.";
                     dirty_snap = true;
                     break;
@@ -1913,6 +1933,7 @@ void HardwareWorkerMain(AppState* st) {
 
                 case HwCmdKind::SetBrightness: {
                     uint8_t pct = std::clamp<uint8_t>(cmd.value, 0, 100);
+                    bool was_on = local.backlight.enabled;
                     local.backlight.brightness = pct;
                     local.backlight.enabled = (pct > 0);
                     if (local.bios_ready && local.caps.wmi_backlight_supported) {
@@ -1922,6 +1943,10 @@ void HardwareWorkerMain(AppState* st) {
                         const RgbColor& c = local.zone_colors.zones[0];
                         uint8_t inten = static_cast<uint8_t>((pct * 255) / 100);
                         SetLampArraySolidColor(hid_devs[hid_lamp_idx], c.r, c.g, c.b, inten, err);
+                    }
+                    if (!was_on && local.backlight.enabled) {
+                        has_last_hw_frame = false;
+                        next_anim = clock::now();
                     }
                     local.status_msg = L"Keyboard brightness: " + std::to_wstring(pct) + L"%.";
                     dirty_snap = true;
@@ -2008,8 +2033,8 @@ void HardwareWorkerMain(AppState* st) {
 
         auto now = clock::now();
 
-        // 2. Step RGB animation frame if due (runs 100% off UI thread!)
-        if (anim_cfg.effect != RgbEffect::Static && now >= next_anim) {
+        // 2. Step RGB animation frame if due (paused while keyboard backlight is off!)
+        if (anim_cfg.effect != RgbEffect::Static && local.backlight.enabled && now >= next_anim) {
             LARGE_INTEGER ctr{};
             QueryPerformanceCounter(&ctr);
             double elapsed = static_cast<double>(ctr.QuadPart - anim_start.QuadPart) /
@@ -2019,9 +2044,11 @@ void HardwareWorkerMain(AppState* st) {
             anim_cfg.thermal_temp_c = local.last_temp_c;
             FourZoneColors frame = EvaluateRgbAnimation(anim_cfg, elapsed);
 
-            if (!has_last_hw_frame || !FourZoneColorsEqual(frame, last_hw_frame)) {
+            const bool use_wmi_rgb = local.bios_ready && local.caps.wmi_rgb_zone_count > 0;
+            const uint8_t active_zones = (use_wmi_rgb && local.caps.wmi_rgb_zone_count == 4) ? 4u : 1u;
+            if (!has_last_hw_frame || !RgbFramesEqualForZoneCount(frame, last_hw_frame, active_zones)) {
                 std::wstring err;
-                if (local.bios_ready && local.caps.wmi_rgb_zone_count > 0) {
+                if (use_wmi_rgb) {
                     OmenHardware hw(bios);
                     hw.WriteFourZoneColorsCached(cached_rgb_buf, frame, err);
                 } else if (hid_lamp_idx >= 0) {
@@ -2042,7 +2069,7 @@ void HardwareWorkerMain(AppState* st) {
                 PostMessageW(st->hwnd, WM_APP_ANIM_FRAME, 0, 0);
             }
 
-            int step_ms = (local.bios_ready && local.caps.wmi_rgb_zone_count > 0) ? 66 : 40;
+            int step_ms = use_wmi_rgb ? 66 : 40;
             next_anim = now + std::chrono::milliseconds(step_ms);
         }
 
@@ -2102,6 +2129,9 @@ void HardwareWorkerMain(AppState* st) {
                 step_fan_curve(false);
             }
             step_power_governor(false);
+            if (pending_eco_fps_sync && local.tel.nv.available) {
+                sync_eco_fps_cap(current_profile);
+            }
             run_automation(false);
 
             dirty_snap = true;
@@ -2160,7 +2190,8 @@ void HardwareWorkerMain(AppState* st) {
     }
 
     // Safely restore Eco 60 FPS cap, CleanCreek, or BIOS Auto fans when BadOmen shuts down cleanly.
-    if (gpu_tuning.eco_fps_cap_active) {
+    // Skip NVAPI restore if the dGPU is sleeping in D3cold (startup recovery restores when next awake).
+    if (gpu_tuning.eco_fps_cap_active && !(local.tel.nv.sleeping && !local.tel.nv.available)) {
         std::wstring nerr;
         uint32_t restore = IsValidMaxFrameRate(gpu_tuning.saved_pre_eco_fps)
                                ? gpu_tuning.saved_pre_eco_fps : 0u;

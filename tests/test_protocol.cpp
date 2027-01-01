@@ -246,6 +246,16 @@ int main() {
     FourZoneColors sc0 = EvaluateRgbAnimation(acfg, 0.0);
     assert(sc0.zones[2].r > sc0.zones[0].r);
 
+    // 1-zone vs 4-zone frame equality (Victus 1-zone / HID LampArray skip unused zones 1..3)
+    FourZoneColors z_a{};
+    z_a.zones = {{{10, 20, 30}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}}};
+    FourZoneColors z_b{};
+    z_b.zones = {{{10, 20, 30}, {255, 0, 0}, {0, 255, 0}, {0, 0, 255}}};
+    assert(RgbFramesEqualForZoneCount(z_a, z_b, 1));
+    assert(!RgbFramesEqualForZoneCount(z_a, z_b, 4));
+    z_b.zones[0].r = 11;
+    assert(!RgbFramesEqualForZoneCount(z_a, z_b, 1));
+
     // 11. Custom Fan Curve Engine tests
     FanCurvePoints bal = GetFanCurvePreset(FanCurvePreset::Balanced);
     assert(DetectFanCurvePreset(bal) == FanCurvePreset::Balanced);

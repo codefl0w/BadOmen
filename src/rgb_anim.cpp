@@ -288,4 +288,11 @@ bool FourZoneColorsEqual(const FourZoneColors& a, const FourZoneColors& b) {
     return true;
 }
 
+bool RgbFramesEqualForZoneCount(const FourZoneColors& a, const FourZoneColors& b, uint8_t zone_count) {
+    if (zone_count == 1) {
+        return a.zones[0] == b.zones[0];
+    }
+    return FourZoneColorsEqual(a, b);
+}
+
 }  // namespace badomen
