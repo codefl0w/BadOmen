@@ -199,6 +199,15 @@ struct ProfilePowerTarget {
     uint8_t concurrent_tdp = 0;  // 0 = skip 0x20008/0x29 byte[3]
 };
 
+namespace bios_sensor_mask {
+constexpr uint8_t kIr = 0x01u;
+constexpr uint8_t kAmbient = 0x02u;
+constexpr uint8_t kPch = 0x04u;
+constexpr uint8_t kVrm = 0x08u;
+constexpr uint8_t kNbAmbient = 0x10u;
+constexpr uint8_t kAll = 0x1Fu;
+}  // namespace bios_sensor_mask
+
 struct BiosSensors {
     int ir_temp_c = -1;          // Sensor 0: IR / skin temperature
     int ambient_temp_c = -1;     // Sensor 1: Board / ambient
@@ -367,7 +376,11 @@ public:
     bool GetSystemDesignData(SystemDesignData& out, const std::wstring& board_id, std::wstring& err);
 
     // GPU MUX Switcher
-    bool GetSupportedGpuModes(uint8_t& out_mask, bool& out_legacy, std::wstring& err);
+    bool GetSupportedGpuModes(
+        uint8_t& out_mask,
+        bool& out_legacy,
+        std::wstring& err,
+        const SystemDesignData* cached_design = nullptr);
     bool GetGpuMode(GpuMode& out_mode, bool& out_no_reboot_flag, std::wstring& err);
     bool SetGpuMode(GpuMode mode, bool force, bool no_reboot_flag, std::wstring& err);
 
@@ -434,6 +447,7 @@ public:
     bool SetGpuPower(const GpuPowerState& state, std::wstring& err);
 
     // BIOS Sensors & Power Diagnostics
+    void PollBiosSensors(BiosSensors& in_out, uint8_t mask = bios_sensor_mask::kAll);
     BiosSensors GetBiosSensors();
     PowerDiagnostics GetPowerDiagnostics();
 

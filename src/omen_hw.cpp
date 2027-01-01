@@ -799,8 +799,9 @@ void OmenHardware::ProbeCapabilities(
         }
     }
 
-    // 2. GPU Switcher (modern via SystemDesignData[7], or legacy via 0x01/0x52)
-    if (GetSupportedGpuModes(out.gpu_support_mask, out.gpu_switcher_legacy, err)) {
+    // 2. GPU Switcher (reuse already-fetched SystemDesignData[7], or legacy via 0x01/0x52)
+    if (GetSupportedGpuModes(out.gpu_support_mask, out.gpu_switcher_legacy, err,
+                             out.design.valid ? &out.design : nullptr)) {
         out.gpu_switcher_supported = (out.gpu_support_mask != 0);
     }
 
@@ -867,9 +868,29 @@ bool OmenHardware::GetSystemDesignData(
     return true;
 }
 
-bool OmenHardware::GetSupportedGpuModes(uint8_t& out_mask, bool& out_legacy, std::wstring& err) {
+bool OmenHardware::GetSupportedGpuModes(
+    uint8_t& out_mask,
+    bool& out_legacy,
+    std::wstring& err,
+    const SystemDesignData* cached_design) {
     out_mask = kGpuSupportNone;
     out_legacy = false;
+
+    if (cached_design && cached_design->valid) {
+        if (cached_design->gpu_support_mask != 0) {
+            out_mask = cached_design->gpu_support_mask;
+            return true;
+        }
+        WmiBiosResult legacy = bios_.Execute(
+            wmi_cmd::kBiosConfigRead, wmi_cmd::kTypeGpuMode, {}, 4);
+        if (legacy.ok()) {
+            out_legacy = true;
+            out_mask = static_cast<uint8_t>(kGpuSupportHybrid | kGpuSupportDiscrete);
+            return true;
+        }
+        err = legacy.error_message;
+        return false;
+    }
 
     std::vector<uint8_t> zeros(4, 0);
     WmiBiosResult res = bios_.Execute(
@@ -1385,8 +1406,8 @@ bool OmenHardware::SetGpuPower(const GpuPowerState& state, std::wstring& err) {
     return true;
 }
 
-BiosSensors OmenHardware::GetBiosSensors() {
-    BiosSensors s{};
+void OmenHardware::PollBiosSensors(BiosSensors& in_out, uint8_t mask) {
+    if (mask == 0) return;
     auto read_sensor = [&](uint8_t id) -> int {
         std::vector<uint8_t> in = {id, 0, 0, 0};
         WmiBiosResult res = bios_.Execute(
@@ -1399,11 +1420,16 @@ BiosSensors OmenHardware::GetBiosSensors() {
         }
         return -1;
     };
-    s.ir_temp_c = read_sensor(0);
-    s.ambient_temp_c = read_sensor(1);
-    s.pch_temp_c = read_sensor(2);
-    s.vrm_temp_c = read_sensor(3);
-    s.nb_ambient_temp_c = read_sensor(4);
+    if (mask & bios_sensor_mask::kIr)        in_out.ir_temp_c = read_sensor(0);
+    if (mask & bios_sensor_mask::kAmbient)   in_out.ambient_temp_c = read_sensor(1);
+    if (mask & bios_sensor_mask::kPch)       in_out.pch_temp_c = read_sensor(2);
+    if (mask & bios_sensor_mask::kVrm)       in_out.vrm_temp_c = read_sensor(3);
+    if (mask & bios_sensor_mask::kNbAmbient) in_out.nb_ambient_temp_c = read_sensor(4);
+}
+
+BiosSensors OmenHardware::GetBiosSensors() {
+    BiosSensors s{};
+    PollBiosSensors(s, bios_sensor_mask::kAll);
     return s;
 }
 

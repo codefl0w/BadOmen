@@ -1291,8 +1291,14 @@ int CmdRgb(const std::vector<std::wstring>& args) {
         std::vector<uint8_t> cached_buf;
         FourZoneColors original_colors{};
         bool have_original = false;
+        uint8_t anim_zones = use_hid ? 1u : 4u;
 
         if (use_wmi) {
+            KeyboardLightingType anim_kb_type = KeyboardLightingType::Unknown;
+            if (hw.GetKeyboardLightingType(anim_kb_type, err)) {
+                uint8_t zc = ZoneCountForLightingType(anim_kb_type);
+                if (zc == 1 || zc == 4) anim_zones = zc;
+            }
             if (!hw.ReadRawFourZoneBuffer(cached_buf, err)) {
                 std::wcerr << L"Error reading BIOS RGB buffer: " << err << L"\n";
                 return 1;
@@ -1351,7 +1357,7 @@ int CmdRgb(const std::vector<std::wstring>& args) {
             }
 
             FourZoneColors frame = EvaluateRgbAnimation(cfg, elapsed);
-            if (!have_last || !FourZoneColorsEqual(frame, last_sent)) {
+            if (!have_last || !RgbFramesEqualForZoneCount(frame, last_sent, anim_zones)) {
                 if (use_wmi) {
                     hw.WriteFourZoneColorsCached(cached_buf, frame, err);
                 } else if (use_hid) {

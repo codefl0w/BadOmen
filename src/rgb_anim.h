@@ -45,4 +45,7 @@ FourZoneColors EvaluateRgbAnimation(const RgbAnimConfig& cfg, double t_sec);
 // Returns true if two FourZoneColors frames are identical (for WMI delta skipping).
 bool FourZoneColorsEqual(const FourZoneColors& a, const FourZoneColors& b);
 
+// Returns true if frames are identical across active zones (zone_count==1 compares zone 0 only).
+bool RgbFramesEqualForZoneCount(const FourZoneColors& a, const FourZoneColors& b, uint8_t zone_count);
+
 }  // namespace badomen
