@@ -139,6 +139,11 @@ NvDevicePowerState ClassifyDevicePowerState(
 
 NvmlMonitor::NvmlMonitor() {
     cfgmgr_dll_ = LoadLibraryW(L"cfgmgr32.dll");
+    if (cfgmgr_dll_) {
+        HMODULE cm = static_cast<HMODULE>(cfgmgr_dll_);
+        fn_cm_status_ = reinterpret_cast<void*>(GetProcAddress(cm, "CM_Get_DevNode_Status"));
+        fn_cm_reg_prop_ = reinterpret_cast<void*>(GetProcAddress(cm, "CM_Get_DevNode_Registry_PropertyW"));
+    }
     has_nv_pci_ = FindNvidiaDevInst();
 
     // Never call nvmlInit while the dGPU is asleep in Runtime D3 (avoids waking it in Hybrid mode).
@@ -153,6 +158,8 @@ NvmlMonitor::~NvmlMonitor() {
     if (cfgmgr_dll_) {
         FreeLibrary(static_cast<HMODULE>(cfgmgr_dll_));
         cfgmgr_dll_ = nullptr;
+        fn_cm_status_ = nullptr;
+        fn_cm_reg_prop_ = nullptr;
     }
 }
 
@@ -210,9 +217,8 @@ NvDevicePowerState NvmlMonitor::QueryPowerState() {
         if (!has_nv_pci_) return NvDevicePowerState::Unknown;
     }
 
-    HMODULE cm = static_cast<HMODULE>(cfgmgr_dll_);
-    auto pStatus = reinterpret_cast<FnCmGetDevNodeStatus>(GetProcAddress(cm, "CM_Get_DevNode_Status"));
-    auto pRegProp = reinterpret_cast<FnCmGetDevNodeRegPropW>(GetProcAddress(cm, "CM_Get_DevNode_Registry_PropertyW"));
+    auto pStatus = reinterpret_cast<FnCmGetDevNodeStatus>(fn_cm_status_);
+    auto pRegProp = reinterpret_cast<FnCmGetDevNodeRegPropW>(fn_cm_reg_prop_);
     if (!pStatus || !pRegProp) return NvDevicePowerState::Unknown;
 
     ULONG dev_status = 0;
@@ -278,20 +284,50 @@ bool NvmlMonitor::EnsureNvmlInit() {
 
     dll_ = mod;
     device_ = dev;
+    fn_shutdown_ = reinterpret_cast<void*>(GetProcAddress(mod, "nvmlShutdown"));
+    fn_get_temp_ = reinterpret_cast<void*>(GetProcAddress(mod, "nvmlDeviceGetTemperature"));
+    fn_get_util_ = reinterpret_cast<void*>(GetProcAddress(mod, "nvmlDeviceGetUtilizationRates"));
+    fn_get_power_ = reinterpret_cast<void*>(GetProcAddress(mod, "nvmlDeviceGetPowerUsage"));
+    fn_get_plim_ = reinterpret_cast<void*>(GetProcAddress(mod, "nvmlDeviceGetEnforcedPowerLimit"));
+    fn_get_clock_ = reinterpret_cast<void*>(GetProcAddress(mod, "nvmlDeviceGetClockInfo"));
+    fn_get_mem_ = reinterpret_cast<void*>(GetProcAddress(mod, "nvmlDeviceGetMemoryInfo"));
+
+    // Cache static GPU name & driver version once per NVML session (avoids per-tick calls & allocations).
+    auto get_name = reinterpret_cast<FnNvmlGetName>(GetProcAddress(mod, "nvmlDeviceGetName"));
+    if (get_name) {
+        char name_buf[96]{};
+        if (get_name(dev, name_buf, sizeof(name_buf)) == kNvmlSuccess) {
+            cached_name_ = AnsiToWide(name_buf);
+        }
+    }
+    auto get_driver = reinterpret_cast<FnNvmlGetDriver>(GetProcAddress(mod, "nvmlSystemGetDriverVersion"));
+    if (get_driver) {
+        char drv_buf[80]{};
+        if (get_driver(drv_buf, sizeof(drv_buf)) == kNvmlSuccess) {
+            cached_driver_ = AnsiToWide(drv_buf);
+        }
+    }
+
     ready_ = true;
     return true;
 }
 
 void NvmlMonitor::ShutdownNvml() {
     if (dll_) {
-        HMODULE mod = static_cast<HMODULE>(dll_);
         if (ready_) {
-            auto shutdown = reinterpret_cast<FnNvmlShutdown>(GetProcAddress(mod, "nvmlShutdown"));
+            auto shutdown = reinterpret_cast<FnNvmlShutdown>(fn_shutdown_);
             if (shutdown) shutdown();
         }
-        FreeLibrary(mod);
+        FreeLibrary(static_cast<HMODULE>(dll_));
         dll_ = nullptr;
         device_ = nullptr;
+        fn_shutdown_ = nullptr;
+        fn_get_temp_ = nullptr;
+        fn_get_util_ = nullptr;
+        fn_get_power_ = nullptr;
+        fn_get_plim_ = nullptr;
+        fn_get_clock_ = nullptr;
+        fn_get_mem_ = nullptr;
         ready_ = false;
     }
 }
@@ -316,32 +352,17 @@ bool NvmlMonitor::Poll(NvidiaTelemetry& out) {
 
     if (!EnsureNvmlInit() || !dll_ || !device_) return false;
 
-    HMODULE mod = static_cast<HMODULE>(dll_);
-    auto get_name = reinterpret_cast<FnNvmlGetName>(GetProcAddress(mod, "nvmlDeviceGetName"));
-    auto get_driver = reinterpret_cast<FnNvmlGetDriver>(GetProcAddress(mod, "nvmlSystemGetDriverVersion"));
-    auto get_temp = reinterpret_cast<FnNvmlGetTemp>(GetProcAddress(mod, "nvmlDeviceGetTemperature"));
-    auto get_util = reinterpret_cast<FnNvmlGetUtil>(GetProcAddress(mod, "nvmlDeviceGetUtilizationRates"));
-    auto get_power = reinterpret_cast<FnNvmlGetPower>(GetProcAddress(mod, "nvmlDeviceGetPowerUsage"));
-    auto get_plim = reinterpret_cast<FnNvmlGetPowerLimit>(GetProcAddress(mod, "nvmlDeviceGetEnforcedPowerLimit"));
-    auto get_clock = reinterpret_cast<FnNvmlGetClock>(GetProcAddress(mod, "nvmlDeviceGetClockInfo"));
-    auto get_mem = reinterpret_cast<FnNvmlGetMem>(GetProcAddress(mod, "nvmlDeviceGetMemoryInfo"));
+    auto get_temp = reinterpret_cast<FnNvmlGetTemp>(fn_get_temp_);
+    auto get_util = reinterpret_cast<FnNvmlGetUtil>(fn_get_util_);
+    auto get_power = reinterpret_cast<FnNvmlGetPower>(fn_get_power_);
+    auto get_plim = reinterpret_cast<FnNvmlGetPowerLimit>(fn_get_plim_);
+    auto get_clock = reinterpret_cast<FnNvmlGetClock>(fn_get_clock_);
+    auto get_mem = reinterpret_cast<FnNvmlGetMem>(fn_get_mem_);
 
     out.available = true;
     out.sleeping = false;
-    if (get_name) {
-        char name_buf[96]{};
-        if (get_name(device_, name_buf, sizeof(name_buf)) == kNvmlSuccess) {
-            out.name = AnsiToWide(name_buf);
-            cached_name_ = out.name;
-        }
-    }
-    if (get_driver) {
-        char drv_buf[80]{};
-        if (get_driver(drv_buf, sizeof(drv_buf)) == kNvmlSuccess) {
-            out.driver_version = AnsiToWide(drv_buf);
-            cached_driver_ = out.driver_version;
-        }
-    }
+    out.name = cached_name_;
+    out.driver_version = cached_driver_;
     if (get_temp) {
         unsigned int t = 0;
         if (get_temp(device_, kNvmlTemperatureGpu, &t) == kNvmlSuccess) {
@@ -444,8 +465,9 @@ AcpiThermalMonitor::AcpiThermalMonitor() {
     auto pOpen = reinterpret_cast<FnOpen>(GetProcAddress(mod, "PdhOpenQueryW"));
     auto pAddEn = reinterpret_cast<FnAddEn>(GetProcAddress(mod, "PdhAddEnglishCounterW"));
     auto pCollect = reinterpret_cast<FnCollect>(GetProcAddress(mod, "PdhCollectQueryData"));
+    auto pGetArr = GetProcAddress(mod, "PdhGetFormattedCounterArrayW");
     auto pClose = reinterpret_cast<FnClose>(GetProcAddress(mod, "PdhCloseQuery"));
-    if (!pOpen || !pAddEn || !pCollect || !pClose) {
+    if (!pOpen || !pAddEn || !pCollect || !pGetArr || !pClose) {
         FreeLibrary(mod);
         return;
     }
@@ -470,18 +492,24 @@ AcpiThermalMonitor::AcpiThermalMonitor() {
     dll_ = mod;
     query_ = q;
     counter_ = c;
+    fn_collect_ = reinterpret_cast<void*>(pCollect);
+    fn_get_arr_ = reinterpret_cast<void*>(pGetArr);
+    fn_close_ = reinterpret_cast<void*>(pClose);
     ready_ = true;
 }
 
 AcpiThermalMonitor::~AcpiThermalMonitor() {
     if (dll_) {
         using FnClose = PDH_STATUS(WINAPI*)(PDH_HQUERY);
-        auto pClose = reinterpret_cast<FnClose>(GetProcAddress(static_cast<HMODULE>(dll_), "PdhCloseQuery"));
+        auto pClose = reinterpret_cast<FnClose>(fn_close_);
         if (pClose && query_) pClose(static_cast<PDH_HQUERY>(query_));
         FreeLibrary(static_cast<HMODULE>(dll_));
         dll_ = nullptr;
         query_ = nullptr;
         counter_ = nullptr;
+        fn_collect_ = nullptr;
+        fn_get_arr_ = nullptr;
+        fn_close_ = nullptr;
         ready_ = false;
     }
 }
@@ -491,23 +519,32 @@ int AcpiThermalMonitor::SampleMaxTempC() {
     using FnCollect = PDH_STATUS(WINAPI*)(PDH_HQUERY);
     using FnGetArr = PDH_STATUS(WINAPI*)(PDH_HCOUNTER, DWORD, LPDWORD, LPDWORD, PPDH_FMT_COUNTERVALUE_ITEM_W);
 
-    HMODULE mod = static_cast<HMODULE>(dll_);
-    auto pCollect = reinterpret_cast<FnCollect>(GetProcAddress(mod, "PdhCollectQueryData"));
-    auto pGetArr = reinterpret_cast<FnGetArr>(GetProcAddress(mod, "PdhGetFormattedCounterArrayW"));
+    auto pCollect = reinterpret_cast<FnCollect>(fn_collect_);
+    auto pGetArr = reinterpret_cast<FnGetArr>(fn_get_arr_);
     if (!pCollect || !pGetArr) return -1;
 
     if (pCollect(static_cast<PDH_HQUERY>(query_)) != ERROR_SUCCESS) return -1;
 
-    DWORD buf_sz = 0;
+    DWORD buf_sz = static_cast<DWORD>(sample_buf_.size());
     DWORD count = 0;
-    PDH_STATUS st = pGetArr(static_cast<PDH_HCOUNTER>(counter_), PDH_FMT_DOUBLE, &buf_sz, &count, nullptr);
-    if (st != static_cast<PDH_STATUS>(PDH_MORE_DATA) || buf_sz == 0 || count == 0) return -1;
-
-    std::vector<uint8_t> buf(buf_sz);
-    auto* items = reinterpret_cast<PPDH_FMT_COUNTERVALUE_ITEM_W>(buf.data());
-    if (pGetArr(static_cast<PDH_HCOUNTER>(counter_), PDH_FMT_DOUBLE, &buf_sz, &count, items) != ERROR_SUCCESS) {
-        return -1;
+    PDH_STATUS st = pGetArr(
+        static_cast<PDH_HCOUNTER>(counter_),
+        PDH_FMT_DOUBLE,
+        &buf_sz,
+        &count,
+        sample_buf_.empty() ? nullptr : reinterpret_cast<PPDH_FMT_COUNTERVALUE_ITEM_W>(sample_buf_.data()));
+    if (st == static_cast<PDH_STATUS>(PDH_MORE_DATA) && buf_sz > 0) {
+        sample_buf_.resize(buf_sz);
+        st = pGetArr(
+            static_cast<PDH_HCOUNTER>(counter_),
+            PDH_FMT_DOUBLE,
+            &buf_sz,
+            &count,
+            reinterpret_cast<PPDH_FMT_COUNTERVALUE_ITEM_W>(sample_buf_.data()));
     }
+    if (st != ERROR_SUCCESS || count == 0) return -1;
+
+    auto* items = reinterpret_cast<PPDH_FMT_COUNTERVALUE_ITEM_W>(sample_buf_.data());
 
     int max_c = -1;
     for (DWORD i = 0; i < count; ++i) {
@@ -637,38 +674,73 @@ bool ParseWinPowerOverlay(const std::wstring& text, WinPowerOverlay& out) {
     return false;
 }
 
+namespace {
+
+// Cached powrprof.dll entry points (avoids repeated LoadLibraryW/GetProcAddress per call).
+struct PowrProfApi {
+    HMODULE dll = nullptr;
+    FnPowerGetActualOverlay get_actual = nullptr;
+    FnPowerSetActiveOverlay set_active = nullptr;
+    FnPowerGetUserMode get_ac = nullptr;
+    FnPowerSetUserMode set_ac = nullptr;
+    FnPowerGetUserMode get_dc = nullptr;
+    FnPowerSetUserMode set_dc = nullptr;
+    bool loaded = false;
+
+    ~PowrProfApi() {
+        if (dll) {
+            FreeLibrary(dll);
+            dll = nullptr;
+        }
+    }
+
+    bool EnsureLoaded() {
+        if (loaded) return dll != nullptr;
+        loaded = true;
+        dll = LoadLibraryW(L"powrprof.dll");
+        if (!dll) return false;
+        get_actual = reinterpret_cast<FnPowerGetActualOverlay>(GetProcAddress(dll, "PowerGetActualOverlayScheme"));
+        set_active = reinterpret_cast<FnPowerSetActiveOverlay>(GetProcAddress(dll, "PowerSetActiveOverlayScheme"));
+        get_ac = reinterpret_cast<FnPowerGetUserMode>(GetProcAddress(dll, "PowerGetUserConfiguredACPowerMode"));
+        set_ac = reinterpret_cast<FnPowerSetUserMode>(GetProcAddress(dll, "PowerSetUserConfiguredACPowerMode"));
+        get_dc = reinterpret_cast<FnPowerGetUserMode>(GetProcAddress(dll, "PowerGetUserConfiguredDCPowerMode"));
+        set_dc = reinterpret_cast<FnPowerSetUserMode>(GetProcAddress(dll, "PowerSetUserConfiguredDCPowerMode"));
+        return true;
+    }
+};
+
+PowrProfApi& GetPowrProf() {
+    static PowrProfApi api;
+    return api;
+}
+
+}  // namespace
+
 bool GetWinPowerOverlay(WinPowerOverlay& out) {
     out = WinPowerOverlay::Unknown;
-    HMODULE mod = LoadLibraryW(L"powrprof.dll");
-    if (!mod) return false;
+    auto& api = GetPowrProf();
+    if (!api.EnsureLoaded()) return false;
 
-    bool ok = false;
     // Prefer Windows 11 native AC/DC user-configured power mode API (persists across AC/DC switches).
     const bool on_ac = IsCurrentlyOnAcPower();
-    auto fn_win11 = reinterpret_cast<FnPowerGetUserMode>(
-        GetProcAddress(mod, on_ac ? "PowerGetUserConfiguredACPowerMode" : "PowerGetUserConfiguredDCPowerMode"));
+    auto fn_win11 = on_ac ? api.get_ac : api.get_dc;
     if (fn_win11) {
         GUID g{};
         if (fn_win11(&g) == ERROR_SUCCESS) {
             out = GuidToWinPowerOverlay(g);
-            ok = true;
+            return true;
         }
     }
 
     // Fallback for Windows 10 / older builds.
-    if (!ok) {
-        auto fn = reinterpret_cast<FnPowerGetActualOverlay>(
-            GetProcAddress(mod, "PowerGetActualOverlayScheme"));
-        if (fn) {
-            GUID g{};
-            if (fn(&g) == ERROR_SUCCESS) {
-                out = GuidToWinPowerOverlay(g);
-                ok = true;
-            }
+    if (api.get_actual) {
+        GUID g{};
+        if (api.get_actual(&g) == ERROR_SUCCESS) {
+            out = GuidToWinPowerOverlay(g);
+            return true;
         }
     }
-    FreeLibrary(mod);
-    return ok;
+    return false;
 }
 
 bool SetWinPowerOverlay(WinPowerOverlay mode, std::wstring& err) {
@@ -682,42 +754,33 @@ bool SetWinPowerOverlay(WinPowerOverlay mode, std::wstring& err) {
             return false;
     }
 
-    HMODULE mod = LoadLibraryW(L"powrprof.dll");
-    if (!mod) {
+    auto& api = GetPowrProf();
+    if (!api.EnsureLoaded()) {
         err = L"Failed to load powrprof.dll.";
         return false;
     }
 
     // Prefer Windows 11 native AC/DC user-configured power mode API (matches HP Entry.SyncWindowsPowerMode).
     const bool on_ac = IsCurrentlyOnAcPower();
-    auto fn_get11 = reinterpret_cast<FnPowerGetUserMode>(
-        GetProcAddress(mod, on_ac ? "PowerGetUserConfiguredACPowerMode" : "PowerGetUserConfiguredDCPowerMode"));
-    auto fn_set11 = reinterpret_cast<FnPowerSetUserMode>(
-        GetProcAddress(mod, on_ac ? "PowerSetUserConfiguredACPowerMode" : "PowerSetUserConfiguredDCPowerMode"));
+    auto fn_get11 = on_ac ? api.get_ac : api.get_dc;
+    auto fn_set11 = on_ac ? api.set_ac : api.set_dc;
     if (fn_set11) {
         GUID cur{};
         if (fn_get11 && fn_get11(&cur) == ERROR_SUCCESS && IsEqualGUID(cur, *guid)) {
-            FreeLibrary(mod);
             return true;
         }
-        DWORD rc11 = fn_set11(guid);
-        if (rc11 == ERROR_SUCCESS) {
-            FreeLibrary(mod);
+        if (fn_set11(guid) == ERROR_SUCCESS) {
             return true;
         }
     }
 
     // Fallback for Windows 10 / older builds.
-    auto fn = reinterpret_cast<FnPowerSetActiveOverlay>(
-        GetProcAddress(mod, "PowerSetActiveOverlayScheme"));
-    if (!fn) {
-        FreeLibrary(mod);
+    if (!api.set_active) {
         err = L"Windows Power Mode API unavailable on this Windows version.";
         return false;
     }
 
-    DWORD rc = fn(guid);
-    FreeLibrary(mod);
+    DWORD rc = api.set_active(guid);
     if (rc != ERROR_SUCCESS) {
         err = L"PowerSetActiveOverlayScheme failed (error " + std::to_wstring(rc) + L").";
         return false;

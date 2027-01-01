@@ -124,6 +124,12 @@ BOOL CALLBACK MonitorEnumCb(HMONITOR hmon, HDC, LPRECT, LPARAM lp) {
     return TRUE;
 }
 
+struct ProbedBrightnessRange {
+    bool has_range = false;
+    DWORD min_val = 0;
+    DWORD max_val = 0;
+};
+
 // Helper: locates the Nth DDC/CI-capable physical monitor and executes an action on its handle.
 template <typename Fn>
 bool WithExternalMonitorHandle(uint32_t target_idx, std::wstring& err, Fn&& fn) {
@@ -149,15 +155,21 @@ bool WithExternalMonitorHandle(uint32_t target_idx, std::wstring& err, Fn&& fn) 
             HANDLE h = phys[i].hPhysicalMonitor;
             DWORD v_cur = 0, v_max = 0, v_min = 0;
             bool responds = false;
+            ProbedBrightnessRange br{};
             if (api.get_bright && api.get_bright(h, &v_min, &v_cur, &v_max)) {
                 responds = true;
+                if (v_max > v_min) {
+                    br.has_range = true;
+                    br.min_val = v_min;
+                    br.max_val = v_max;
+                }
             } else if (api.get_vcp(h, vcp::kBrightness, nullptr, &v_cur, &v_max)) {
                 responds = true;
             }
             if (!responds) continue;
 
             if (ddc_idx == target_idx) {
-                ok = fn(api, h, err);
+                ok = fn(api, h, br, err);
                 done = true;
                 break;
             }
@@ -305,38 +317,41 @@ std::vector<ExternalMonitorInfo> EnumerateExternalMonitors() {
 
 bool SetExternalMonitorBrightness(uint32_t monitor_index, uint32_t percent, std::wstring& err) {
     uint32_t pct = std::min<uint32_t>(percent, 100);
-    return WithExternalMonitorHandle(monitor_index, err, [&](Dxva2Api& api, HANDLE h, std::wstring& e) {
-        DWORD mn = 0, cur = 0, mx = 0;
-        if (api.get_bright && api.set_bright && api.get_bright(h, &mn, &cur, &mx) && mx > mn) {
-            DWORD val = mn + static_cast<DWORD>(std::lround(static_cast<double>(pct) / 100.0 * static_cast<double>(mx - mn)));
-            if (api.set_bright(h, val)) return true;
-        }
-        if (api.set_vcp(h, vcp::kBrightness, pct)) return true;
-        e = L"Monitor rejected DDC/CI brightness write.";
-        return false;
-    });
+    return WithExternalMonitorHandle(
+        monitor_index, err, [&](Dxva2Api& api, HANDLE h, const ProbedBrightnessRange& br, std::wstring& e) {
+            if (br.has_range && api.set_bright) {
+                DWORD val = br.min_val + static_cast<DWORD>(
+                    std::lround(static_cast<double>(pct) / 100.0 * static_cast<double>(br.max_val - br.min_val)));
+                if (api.set_bright(h, val)) return true;
+            }
+            if (api.set_vcp(h, vcp::kBrightness, pct)) return true;
+            e = L"Monitor rejected DDC/CI brightness write.";
+            return false;
+        });
 }
 
 bool SetExternalMonitorContrast(uint32_t monitor_index, uint32_t percent, std::wstring& err) {
     uint32_t pct = std::min<uint32_t>(percent, 100);
-    return WithExternalMonitorHandle(monitor_index, err, [&](Dxva2Api& api, HANDLE h, std::wstring& e) {
-        DWORD mn = 0, cur = 0, mx = 0;
-        if (api.get_contrast && api.set_contrast && api.get_contrast(h, &mn, &cur, &mx) && mx > mn) {
-            DWORD val = mn + static_cast<DWORD>(std::lround(static_cast<double>(pct) / 100.0 * static_cast<double>(mx - mn)));
-            if (api.set_contrast(h, val)) return true;
-        }
-        if (api.set_vcp(h, vcp::kContrast, pct)) return true;
-        e = L"Monitor rejected DDC/CI contrast write.";
-        return false;
-    });
+    return WithExternalMonitorHandle(
+        monitor_index, err, [&](Dxva2Api& api, HANDLE h, const ProbedBrightnessRange&, std::wstring& e) {
+            DWORD mn = 0, cur = 0, mx = 0;
+            if (api.get_contrast && api.set_contrast && api.get_contrast(h, &mn, &cur, &mx) && mx > mn) {
+                DWORD val = mn + static_cast<DWORD>(std::lround(static_cast<double>(pct) / 100.0 * static_cast<double>(mx - mn)));
+                if (api.set_contrast(h, val)) return true;
+            }
+            if (api.set_vcp(h, vcp::kContrast, pct)) return true;
+            e = L"Monitor rejected DDC/CI contrast write.";
+            return false;
+        });
 }
 
 bool SetExternalMonitorVcp(uint32_t monitor_index, uint8_t vcp_code, uint32_t value, std::wstring& err) {
-    return WithExternalMonitorHandle(monitor_index, err, [&](Dxva2Api& api, HANDLE h, std::wstring& e) {
-        if (api.set_vcp(h, vcp_code, value)) return true;
-        e = L"Monitor rejected DDC/CI VCP write (code 0x" + std::to_wstring(vcp_code) + L").";
-        return false;
-    });
+    return WithExternalMonitorHandle(
+        monitor_index, err, [&](Dxva2Api& api, HANDLE h, const ProbedBrightnessRange&, std::wstring& e) {
+            if (api.set_vcp(h, vcp_code, value)) return true;
+            e = L"Monitor rejected DDC/CI VCP write (code 0x" + std::to_wstring(vcp_code) + L").";
+            return false;
+        });
 }
 
 }  // namespace badomen

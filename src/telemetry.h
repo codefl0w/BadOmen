@@ -84,10 +84,19 @@ private:
 
     void* dll_ = nullptr;
     void* device_ = nullptr;
+    void* fn_shutdown_ = nullptr;
+    void* fn_get_temp_ = nullptr;
+    void* fn_get_util_ = nullptr;
+    void* fn_get_power_ = nullptr;
+    void* fn_get_plim_ = nullptr;
+    void* fn_get_clock_ = nullptr;
+    void* fn_get_mem_ = nullptr;
     bool ready_ = false;
     bool nvml_init_failed_ = false;
 
     void* cfgmgr_dll_ = nullptr;
+    void* fn_cm_status_ = nullptr;
+    void* fn_cm_reg_prop_ = nullptr;
     uint32_t nv_devinst_ = 0;
     bool has_nv_pci_ = false;
     std::wstring cached_name_;
@@ -125,6 +134,10 @@ private:
     void* dll_ = nullptr;
     void* query_ = nullptr;
     void* counter_ = nullptr;
+    void* fn_collect_ = nullptr;
+    void* fn_get_arr_ = nullptr;
+    void* fn_close_ = nullptr;
+    std::vector<uint8_t> sample_buf_;
     bool ready_ = false;
 };
 

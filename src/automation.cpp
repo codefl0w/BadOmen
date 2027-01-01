@@ -78,9 +78,8 @@ std::wstring FindRunningWatchedGame(const std::vector<std::wstring>& lowercase_e
     std::wstring matched;
     if (Process32FirstW(snap, &pe)) {
         do {
-            std::wstring proc_low = ToLowerTrim(pe.szExeFile);
             for (const auto& target : lowercase_exes) {
-                if (proc_low == target) {
+                if (_wcsicmp(pe.szExeFile, target.c_str()) == 0) {
                     matched = pe.szExeFile;
                     break;
                 }
