@@ -1927,16 +1927,27 @@ void HardwareWorkerMain(AppState* st) {
                 if ((vis && (pg == 0 || pg == 1)) || hud_on) {
                     hw.GetFanSpeeds(local.fan_rpms, err, local.caps.fan_count);
                 }
-                bool need_bios_sensors =
-                    (vis && pg == 1) ||
+                const uint8_t ir_bit = local.caps.design.use_board_sensor_as_ir
+                                           ? bios_sensor_mask::kAmbient
+                                           : bios_sensor_mask::kIr;
+                const bool need_full_sensors = (vis && pg == 1);
+                const bool bg_gov_sensor_due =
+                    adaptive_cfg.enabled && local.tel.on_ac_power && now >= next_bg_bios_sensors;
+                const bool need_ir_sensor =
                     local.fan_curve_active ||
                     local.profile_fan_active ||
                     (!local.tel.nv.available && local.tel.cpu_temp_c < 0 && anim_cfg.effect == RgbEffect::ThermalVitals);
-                bool bg_gov_sensor_due =
-                    adaptive_cfg.enabled && local.tel.on_ac_power && now >= next_bg_bios_sensors;
-                if (need_bios_sensors || bg_gov_sensor_due) {
-                    local.bios_sensors = hw.GetBiosSensors();
+                if (need_full_sensors) {
+                    hw.PollBiosSensors(local.bios_sensors, bios_sensor_mask::kAll);
                     next_bg_bios_sensors = now + std::chrono::seconds(30);
+                } else if (bg_gov_sensor_due) {
+                    uint8_t gov_mask = static_cast<uint8_t>(
+                        ir_bit | bios_sensor_mask::kPch |
+                        (IsIntelCpuName(local.sys_info.cpu_name) ? bios_sensor_mask::kVrm : 0u));
+                    hw.PollBiosSensors(local.bios_sensors, gov_mask);
+                    next_bg_bios_sensors = now + std::chrono::seconds(30);
+                } else if (need_ir_sensor) {
+                    hw.PollBiosSensors(local.bios_sensors, ir_bit);
                 }
                 if (vis && pg == 1) {
                     local.power_diag = hw.GetPowerDiagnostics();
