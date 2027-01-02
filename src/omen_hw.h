@@ -182,8 +182,12 @@ struct FanTable {
     std::vector<FanTableRow> rows;
 
     bool valid() const { return num_fans > 0 && !rows.empty(); }
-    uint8_t MinFan0Level() const { return valid() ? rows.front().fan_levels[0] : 0; }
-    uint8_t MaxFan0Level() const { return valid() ? rows.back().fan_levels[0] : 0; }
+    uint8_t MinFan0Level() const {
+        return (valid() && !rows.front().fan_levels.empty()) ? rows.front().fan_levels[0] : 0;
+    }
+    uint8_t MaxFan0Level() const {
+        return (valid() && !rows.back().fan_levels.empty()) ? rows.back().fan_levels[0] : 0;
+    }
 };
 
 struct GpuPowerState {
@@ -397,6 +401,12 @@ public:
     bool EnterSoftwareFanControl(ThermalProfile profile, ThermalPolicyVersion ver, std::wstring& err);
     bool SetFanLevels(const std::vector<uint8_t>& levels_100rpm, std::wstring& err);
     bool SetFanPercent(uint8_t percent, const FanTable& table, std::wstring& err);
+    bool SetFanPercent(
+        uint8_t percent,
+        const FanTable& table,
+        ThermalProfile profile,
+        ThermalPolicyVersion ver,
+        std::wstring& err);
     bool SetFanAuto(ThermalProfile profile, ThermalPolicyVersion ver, std::wstring& err);
     // Desktop 7-slot per-fan duty control (0x20008 / 0x2D Get, 0x32 Set; 0xFF = leave unchanged).
     bool GetDesktopFanLevels(std::vector<uint8_t>& out_levels, std::wstring& err);
@@ -434,7 +444,10 @@ public:
     bool SetGpuPower(const GpuPowerState& state, std::wstring& err);
 
     // BIOS Sensors & Power Diagnostics
-    BiosSensors GetBiosSensors();
+    // sensor_mask follows SystemDesignData[10] (bits 0..4); 0 probes all 5 sensors.
+    BiosSensors GetBiosSensors(uint8_t sensor_mask = 0x1Fu);
+    bool GetAdapterStatus(AdapterStatusInfo& out_info, std::wstring& err);
+    bool GetThermalThrottling(bool& out_throttling, std::wstring& err);
     PowerDiagnostics GetPowerDiagnostics();
 
     // Keyboard Lighting (4-Zone, 1-Zone Victus, Legacy 4-Zone, Idle timeout)

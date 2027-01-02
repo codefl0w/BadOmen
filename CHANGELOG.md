@@ -2,6 +2,29 @@
 The changelog only includes what's new. To read feature descriptions, see [Features](https://github.com/codefl0w/BadOmen?tab=readme-ov-file#what-you-get).
 
 
+# [0.3.0] - 02.01.2027
+
+### Added
+
+- System Optimizer: Add a fast, lightweight **Optimizer** tab for cleaning Windows temp files, update/crash logs, HP/OMEN junk, safe browser caches (never touching logins, passwords, or cookies), game launcher caches, opt-in GPU shader caches, and the Recycle Bin, alongside an instant **Boost RAM** button that clears standby memory and trims idle apps without freezing your PC
+- Multi-Profile Fan Curves: Add 4 customizable fan curve profile slots (`Quiet`, `Balanced`, `Gaming`, `Custom`) that save independently and can be switched from the Performance tab, the system tray menu, or the CLI
+- Fan Curve Import & Export: Export single fan curve profiles or all 4 profiles as clean shareable JSON files, and import curves back in with automatic thermal safety checks
+
+### Improved
+
+- Official Hub Disabler: Now also stops and disables HP Insights Analytics, HP companion background services, and hidden OMEN background tasks so they stop restarting at boot and overriding your settings, with automatic boot enforcement when enabled (still cleanly reversible anytime)
+- Keyboard Lighting on Boot: When launch-on-boot is enabled, BadOmen now automatically restores your last saved keyboard colors, brightness, backlight state, idle auto-off, and lighting animation right after startup
+- Tray Memory & Idle Efficiency: Release graphics and NVIDIA driver resources while hidden in the tray, slow background polling when idle, and manage Windows scheduled tasks directly instead of spawning background helper commands for lower tray RAM, faster startup, and reliable non-English Windows support
+- Laptop Autostart Reliability: Launch-on-boot now starts properly on battery power and stays running without being stopped when unplugging your charger or after 72 hours of uptime
+- Codebase: Split the desktop GUI into smaller, focused modules for faster builds and easier maintenance because it was a 6K LoC mess
+
+### Fixed
+
+- Cooling & Thermal Safety: Added fail-safe fan speed floors when temperature sensors are unavailable, faster wake-up from silent idle under sudden CPU load, desktop fan curve support, and proper chassis sensor fallback on newer 2026+ laptops
+- Hybrid GPU & Power Recovery: Prevented sleeping NVIDIA GPUs from being woken up unnecessarily or leaving stale gaming heat and power limits active after going to sleep, and ensured GPU power limits recover cleanly after switching chargers or waking from sleep
+- Hotkeys, Lighting & Settings Stability: Fixed a rare background loop that could cause high CPU usage and stop OMEN/Fn+P hotkeys after sleep, paused keyboard animations whenever the backlight is off, prevented settings saves from overwriting Eco 60 FPS cap recovery or Hub backups, and restored your previous profile when unplugging AC during Game Auto-Boost
+
+
 # [0.2.0] - 31.12.2026
 
 ### Added

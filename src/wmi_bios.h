@@ -149,12 +149,17 @@ public:
     static const wchar_t* MethodNameForOutSize(uint32_t out_size);
 
 private:
+    HRESULT EnsureMethodReady(int bucket_idx);
+
     IWbemLocator* locator_ = nullptr;
     IWbemServices* services_ = nullptr;
     IEnumWbemClassObject* event_enum_ = nullptr;
     IWbemClassObject* cls_bintm_ = nullptr;
     IWbemClassObject* cls_datain_ = nullptr;
-    IWbemClassObject* in_params_def_[5]{};  // cached method signatures for 0, 4, 128, 1024, 4096
+    IWbemClassObject* in_params_def_[5]{};  // lazily cached method signatures for 0, 4, 128, 1024, 4096
+    wchar_t* bstr_path_ = nullptr;          // cached BSTR for instance_path_
+    wchar_t* bstr_methods_[5]{};            // lazily cached BSTR method names
+    void* secu_sa_ = nullptr;               // cached 4-byte "SECU" SAFEARRAY
     std::wstring instance_path_;
     bool connected_ = false;
 };

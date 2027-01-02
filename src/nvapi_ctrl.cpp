@@ -63,6 +63,8 @@ void SanitizeGpuClockOffsets(
 
 nvapi_abi::NvPstates20InfoV2 BuildPstates20OffsetPayload(uint32_t domain_id, int offset_mhz) {
     // Matches HP NvidiaOC.exe exact NvAPI_GPU_SetPstates20 payload (0x21CF8, P0, 1 clock entry).
+    // Clamp offset_mhz before * 1000 to prevent signed 32-bit overflow UB.
+    int clamped = std::clamp(offset_mhz, -2000, 2000);
     nvapi_abi::NvPstates20InfoV2 p20{};
     p20.version = nvapi_abi::kPstates20VersionV2;
     p20.num_pstates = 1;
@@ -70,7 +72,7 @@ nvapi_abi::NvPstates20InfoV2 BuildPstates20OffsetPayload(uint32_t domain_id, int
     p20.num_base_voltages = 0;
     p20.pstates[0].pstate_id = 0;
     p20.pstates[0].clocks[0].domain_id = domain_id;
-    p20.pstates[0].clocks[0].freq_delta_khz.value = offset_mhz * 1000;
+    p20.pstates[0].clocks[0].freq_delta_khz.value = clamped * 1000;
     return p20;
 }
 
@@ -82,7 +84,7 @@ NvGpuClockInfo ParsePstates20ClockInfo(const nvapi_abi::NvPstates20InfoV2& info)
         const auto& ps = info.pstates[i];
         if (ps.pstate_id != 0) continue;
         out.available = true;
-        out.editable = (info.is_editable != 0 && ps.is_editable != 0);
+        out.editable = ((info.is_editable & 1u) != 0 && (ps.is_editable & 1u) != 0);
         for (uint32_t c = 0; c < nc; ++c) {
             const auto& clk = ps.clocks[c];
             if (clk.domain_id == nvapi_abi::kClockDomainCore) {
@@ -114,10 +116,17 @@ void NvApiController::Unload() {
         if (fn_unload) fn_unload();
     }
     initialized_ = false;
+    init_failed_ = false;
     query_interface_ = nullptr;
     if (dll_) {
         FreeLibrary(static_cast<HMODULE>(dll_));
         dll_ = nullptr;
+    }
+}
+
+void NvApiController::UnloadIfLoaded() {
+    if (initialized_ || dll_) {
+        Unload();
     }
 }
 
@@ -128,10 +137,7 @@ bool NvApiController::EnsureInit(std::wstring& err) {
         return false;
     }
 
-    HMODULE mod = LoadLibraryW(L"nvapi64.dll");
-    if (!mod) {
-        mod = LoadLibraryW(L"C:\\Windows\\System32\\nvapi64.dll");
-    }
+    HMODULE mod = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!mod) {
         init_failed_ = true;
         err = L"nvapi64.dll not found (no NVIDIA driver installed).";
@@ -149,7 +155,8 @@ bool NvApiController::EnsureInit(std::wstring& err) {
     auto fn_init = ResolveNvFn<FnNvApiInit>(qi, nvapi_abi::kFnInitialize);
     if (!fn_init || fn_init() != 0) {
         FreeLibrary(mod);
-        init_failed_ = true;
+        // Do not permanently latch init_failed_ when nvapi64.dll exists so transient
+        // driver reload / MUX transitions recover on the next call.
         err = L"NvAPI_Initialize failed.";
         return false;
     }
@@ -182,6 +189,8 @@ bool NvApiController::GetPrimaryGpuHandle(void*& out_gpu, std::wstring& err) {
 }
 
 bool NvApiController::GetMaxFrameRate(uint32_t& out_fps, std::wstring& err) {
+    AutoUnloadGuard auto_unload{this};
+
     out_fps = 0;
     if (!EnsureInit(err)) return false;
 
@@ -232,6 +241,8 @@ bool NvApiController::GetMaxFrameRate(uint32_t& out_fps, std::wstring& err) {
 }
 
 bool NvApiController::SetMaxFrameRate(uint32_t fps, std::wstring& err) {
+    AutoUnloadGuard auto_unload{this};
+
     if (!IsValidMaxFrameRate(fps)) {
         err = L"Max frame rate must be 0 (Off) or 20..1000 FPS.";
         return false;
@@ -265,10 +276,12 @@ bool NvApiController::SetMaxFrameRate(uint32_t fps, std::wstring& err) {
             std::memset(setting.get(), 0, sizeof(nvapi_abi::NvDrsSetting));
             setting->version = nvapi_abi::kDrsSettingVersion;
             uint32_t cur = 0;
-            if (fn_get(session, profile, nvapi_abi::kDrsFrlFpsSettingId, setting.get()) == 0) {
+            int grc = fn_get(session, profile, nvapi_abi::kDrsFrlFpsSettingId, setting.get());
+            const bool have_cur = (grc == 0 || grc == -160);
+            if (grc == 0) {
                 cur = setting->current_u32;
             }
-            if (cur == fps) {
+            if (have_cur && cur == fps) {
                 ok = true;
             } else {
                 std::memset(setting.get(), 0, sizeof(nvapi_abi::NvDrsSetting));
@@ -299,11 +312,8 @@ bool NvApiController::SetMaxFrameRate(uint32_t fps, std::wstring& err) {
     return ok;
 }
 
-bool NvApiController::GetClockOffsets(NvGpuClockInfo& out_info, std::wstring& err) {
+bool NvApiController::GetClockOffsetsWithHandle(void* gpu, NvGpuClockInfo& out_info, std::wstring& err) {
     out_info = NvGpuClockInfo{};
-    void* gpu = nullptr;
-    if (!GetPrimaryGpuHandle(gpu, err)) return false;
-
     auto fn_get = ResolveNvFn<FnGpuGetPstates20>(query_interface_, nvapi_abi::kFnGpuGetPstates20);
     if (!fn_get) {
         err = L"NvAPI_GPU_GetPstates20 unavailable.";
@@ -328,7 +338,18 @@ bool NvApiController::GetClockOffsets(NvGpuClockInfo& out_info, std::wstring& er
     return true;
 }
 
+bool NvApiController::GetClockOffsets(NvGpuClockInfo& out_info, std::wstring& err) {
+    AutoUnloadGuard auto_unload{this};
+
+    out_info = NvGpuClockInfo{};
+    void* gpu = nullptr;
+    if (!GetPrimaryGpuHandle(gpu, err)) return false;
+    return GetClockOffsetsWithHandle(gpu, out_info, err);
+}
+
 bool NvApiController::SetClockOffsets(int core_mhz, int mem_mhz, std::wstring& err) {
+    AutoUnloadGuard auto_unload{this};
+
     void* gpu = nullptr;
     if (!GetPrimaryGpuHandle(gpu, err)) return false;
 
@@ -341,7 +362,8 @@ bool NvApiController::SetClockOffsets(int core_mhz, int mem_mhz, std::wstring& e
     // Clamp to hardware-reported bounds when readable, else safe defaults.
     NvGpuClockInfo cur{};
     std::wstring qerr;
-    if (GetClockOffsets(cur, qerr) && cur.available) {
+    const bool have_cur = GetClockOffsetsWithHandle(gpu, cur, qerr) && cur.available;
+    if (have_cur) {
         SanitizeGpuClockOffsets(core_mhz, mem_mhz,
                                 cur.core_min_mhz, cur.core_max_mhz,
                                 cur.mem_min_mhz, cur.mem_max_mhz);
@@ -362,7 +384,15 @@ bool NvApiController::SetClockOffsets(int core_mhz, int mem_mhz, std::wstring& e
         BuildPstates20OffsetPayload(nvapi_abi::kClockDomainMemory, mem_mhz));
     int rc_mem = fn_set(gpu, p_mem.get());
     if (rc_mem != 0) {
-        err = L"NvAPI_GPU_SetPstates20 (Memory) failed (rc=" + std::to_wstring(rc_mem) + L").";
+        // Attempt rollback of Core offset so partial failure does not leave GPU silently overclocked.
+        bool rolled_back = false;
+        if (have_cur && cur.core_offset_mhz != core_mhz) {
+            auto p_rb = std::make_unique<nvapi_abi::NvPstates20InfoV2>(
+                BuildPstates20OffsetPayload(nvapi_abi::kClockDomainCore, cur.core_offset_mhz));
+            rolled_back = (fn_set(gpu, p_rb.get()) == 0);
+        }
+        err = L"NvAPI_GPU_SetPstates20 (Memory) failed (rc=" + std::to_wstring(rc_mem) +
+              (rolled_back ? L"; Core offset rolled back)." : L").");
         return false;
     }
     return true;

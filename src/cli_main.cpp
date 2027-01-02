@@ -4,12 +4,15 @@
 #include "monitor_ddc.h"
 #include "nvapi_ctrl.h"
 #include "omen_hw.h"
+#include "optimizer.h"
 #include "rgb_anim.h"
 #include "telemetry.h"
 #include "version.h"
 #include "wmi_bios.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cwctype>
 #include <iomanip>
 #include <iostream>
@@ -53,7 +56,8 @@ void PrintUsage() {
         << L"  badomen fan max <on|off>                      Toggle Max Fan mode\n"
         << L"  badomen fan set <0-100> [--keepalive]         Set fan speed % via BIOS fan table\n"
         << L"  badomen fan rpm <f1> [f2] [f3]                Set explicit fan RPMs (e.g. 3200 3000)\n"
-        << L"  badomen fan dt get | set <p0|skip> [p1..p6]   Desktop 7-slot per-fan duty (0x20008/0x32)\n\n"
+        << L"  badomen fan dt get | set <p0|skip> [p1..p6]   Desktop 7-slot per-fan duty (0x20008/0x32)\n"
+        << L"  badomen fan curve list|select|rename|export|import  Manage & share 4 fan curve profiles\n\n"
         << L"  badomen gpu get                               Read current & supported BIOS GPU MUX modes\n"
         << L"  badomen gpu set <mode> [--force] [--no-reboot-flag]\n"
         << L"                                                Modes: hybrid | discrete | uma | optimus\n"
@@ -83,6 +87,9 @@ void PrintUsage() {
         << L"  badomen llc get | set <level|default>         BIOS CPU Load-Line Calibration (0x36/0x37) (admin)\n"
         << L"  badomen xmp                                   BIOS Memory XMP certification & speeds (0x18) (admin)\n"
         << L"  badomen cleancreek [status|start|stop] [--profile <mode>]  CleanCreek reverse-fan dust cleaning (admin)\n"
+        << L"  badomen optimize scan [cats...]               Scan junk/cache categories (wintemp|winlogs|hpjunk|browsers|launchers|shaders|recycle)\n"
+        << L"  badomen optimize clean [default|all|cats...]  Clean selected temp & cache categories\n"
+        << L"  badomen optimize ram                          Purge standby list & trim idle processes\n"
         << L"  badomen power get | set <efficiency|balanced|performance>  Windows Power Mode (no admin)\n"
         << L"  badomen hub status | disable | enable         Inspect or cleanly disable/restore official OMEN Hub\n"
         << L"  badomen watch [--launch-gui]                  Watch OMEN Key / Fn+P / Fn+F4 BIOS events\n";
@@ -98,11 +105,22 @@ bool ParseZoneIndex(const std::wstring& arg, size_t& out) {
 }
 
 bool ParseUIntRange(const std::wstring& arg, uint32_t min_v, uint32_t max_v, uint32_t& out, int base = 10) {
-    if (arg.empty()) return false;
+    if (arg.empty() || std::iswspace(arg[0]) || arg[0] == L'-' || arg[0] == L'+') return false;
     wchar_t* end = nullptr;
+    errno = 0;
     unsigned long v = wcstoul(arg.c_str(), &end, base);
-    if (!end || *end != L'\0' || v < min_v || v > max_v) return false;
+    if (errno == ERANGE || !end || end == arg.c_str() || *end != L'\0' || v < min_v || v > max_v) return false;
     out = static_cast<uint32_t>(v);
+    return true;
+}
+
+bool ParseIntRange(const std::wstring& arg, int min_v, int max_v, int& out, int base = 10) {
+    if (arg.empty() || std::iswspace(arg[0])) return false;
+    wchar_t* end = nullptr;
+    errno = 0;
+    long v = wcstol(arg.c_str(), &end, base);
+    if (errno == ERANGE || !end || end == arg.c_str() || *end != L'\0' || v < min_v || v > max_v) return false;
+    out = static_cast<int>(v);
     return true;
 }
 
@@ -502,7 +520,7 @@ int CmdPerf(const std::vector<std::wstring>& args) {
 
     std::wstring sub = ToLower(args[1]);
     if (sub == L"raw") {
-        if (args.size() < 3) {
+        if (args.size() < 3 || args.size() > 4) {
             std::wcerr << L"Usage: badomen perf raw <hex> [bios_fan:0|1]\n";
             return 2;
         }
@@ -512,8 +530,9 @@ int CmdPerf(const std::vector<std::wstring>& args) {
             return 2;
         }
         bool bios_fan = true;
-        if (args.size() >= 4) {
-            ParseOnOff(args[3], bios_fan);
+        if (args.size() == 4 && !ParseOnOff(args[3], bios_fan)) {
+            std::wcerr << L"Invalid bios_fan value '" << args[3] << L"'. Use: 0|1|on|off.\n";
+            return 2;
         }
         if (!hw.SetThermalPolicyRaw(static_cast<uint8_t>(raw_byte), bios_fan, err)) {
             std::wcerr << L"Error setting raw thermal policy: " << err << L"\n";
@@ -536,7 +555,12 @@ int CmdPerf(const std::vector<std::wstring>& args) {
         }
         bool win_sync = true;
         for (size_t i = 3; i < args.size(); ++i) {
-            if (ToLower(args[i]) == L"--no-win-sync") win_sync = false;
+            if (ToLower(args[i]) == L"--no-win-sync") {
+                win_sync = false;
+            } else {
+                std::wcerr << L"Unknown option: " << args[i] << L"\n";
+                return 2;
+            }
         }
 
         SystemDesignData design{};
@@ -549,12 +573,12 @@ int CmdPerf(const std::vector<std::wstring>& args) {
         }
         std::wstring perr;
         GpuPowerState gp = GpuPowerForProfile(profile);
-        hw.SetGpuPower(gp, perr);
+        bool gp_ok = hw.SetGpuPower(gp, perr);
         ProfilePowerTarget pt = ProfilePowerDefaults(
             profile, design.shipping_adapter_watts, design.two_byte_power_limit_supported,
             design.default_concurrent_tdp);
-        hw.SetCpuPowerLimits(pt.pl1_watts, pt.pl2_watts, design.two_byte_power_limit_supported,
-                             perr, IsIntelCpuName(sys.cpu_name));
+        bool pl_ok = hw.SetCpuPowerLimits(pt.pl1_watts, pt.pl2_watts, design.two_byte_power_limit_supported,
+                                          perr, IsIntelCpuName(sys.cpu_name));
         if (pt.concurrent_tdp > 0) hw.SetConcurrentTdp(pt.concurrent_tdp, perr);
 
         AppConfig cfg{};
@@ -564,9 +588,10 @@ int CmdPerf(const std::vector<std::wstring>& args) {
         uint8_t sent = EncodeThermalPolicyByte(profile, ver);
         std::wcout << L"Thermal profile set to " << ThermalProfileName(profile)
                    << L" (" << ThermalPolicyVersionName(ver) << L", code 0x"
-                   << std::hex << std::uppercase << static_cast<int>(sent) << std::dec
-                   << L", PL1=" << pt.pl1_watts << L"W/PL2=" << pt.pl2_watts << L"W"
-                   << L", cTGP=" << (gp.ctgp ? 1 : 0) << L"/PPAB=" << (gp.ppab ? 1 : 0) << L").\n";
+                   << std::hex << std::uppercase << static_cast<int>(sent) << std::dec;
+        if (pl_ok) std::wcout << L", PL1=" << pt.pl1_watts << L"W/PL2=" << pt.pl2_watts << L"W";
+        if (gp_ok) std::wcout << L", cTGP=" << (gp.ctgp ? 1 : 0) << L"/PPAB=" << (gp.ppab ? 1 : 0);
+        std::wcout << L").\n";
 
         if (win_sync) {
             WinPowerOverlay ov = WinPowerOverlay::Balanced;
@@ -588,7 +613,146 @@ int CmdPerf(const std::vector<std::wstring>& args) {
 
 int CmdFan(const std::vector<std::wstring>& args) {
     if (args.size() < 2) {
-        std::wcerr << L"Usage: badomen fan <get|auto|max|set|rpm>\n";
+        std::wcerr << L"Usage: badomen fan <get|auto|max|set|rpm|dt|curve>\n";
+        return 2;
+    }
+
+    std::wstring sub = ToLower(args[1]);
+    if (sub == L"curve" || sub == L"curves") {
+        if (args.size() < 3) {
+            std::wcerr << L"Usage: badomen fan curve list\n"
+                       << L"       badomen fan curve select <0-3|name>\n"
+                       << L"       badomen fan curve rename <0-3> <new_name>\n"
+                       << L"       badomen fan curve export <file.json> [--all]\n"
+                       << L"       badomen fan curve import <file.json> [--slot <0-3>]\n";
+            return 2;
+        }
+        AppConfig cfg{};
+        LoadAppConfig(cfg);
+        std::wstring csub = ToLower(args[2]);
+        if (csub == L"list") {
+            std::wcout << L"Saved Fan Curve Profiles (Active Slot: "
+                       << static_cast<int>(cfg.fan_curve_bank.active_slot) << L"):\n";
+            for (size_t i = 0; i < kFanCurveProfileCount; ++i) {
+                const auto& p = cfg.fan_curve_bank.slots[i];
+                std::wcout << (cfg.fan_curve_bank.active_slot == i ? L"  * [" : L"    [")
+                           << i << L"] " << std::left << std::setw(14) << p.name << std::right
+                           << L" : " << FormatFanCurve(p.points) << L"\n";
+            }
+            return 0;
+        }
+        if (csub == L"select") {
+            if (args.size() < 4) {
+                std::wcerr << L"Usage: badomen fan curve select <0-3|name>\n";
+                return 2;
+            }
+            uint32_t slot = 0;
+            bool found = ParseUIntRange(args[3], 0, static_cast<uint32_t>(kFanCurveProfileCount - 1), slot);
+            if (!found) {
+                std::wstring want = ToLower(args[3]);
+                for (size_t i = 0; i < kFanCurveProfileCount; ++i) {
+                    if (ToLower(cfg.fan_curve_bank.slots[i].name) == want) {
+                        slot = static_cast<uint32_t>(i);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                std::wcerr << L"No fan curve profile matching '" << args[3] << L"'.\n";
+                return 2;
+            }
+            cfg.fan_curve_bank.active_slot = static_cast<uint8_t>(slot);
+            cfg.fan_curve_points = cfg.fan_curve_bank.Active().points;
+            SaveAppConfig(cfg);
+            std::wcout << L"Active fan curve profile set to [" << slot << L"] "
+                       << cfg.fan_curve_bank.Active().name << L" ("
+                       << FormatFanCurve(cfg.fan_curve_points) << L").\n";
+            return 0;
+        }
+        if (csub == L"rename") {
+            uint32_t slot = 0;
+            if (args.size() < 5 || !ParseUIntRange(args[3], 0, static_cast<uint32_t>(kFanCurveProfileCount - 1), slot)) {
+                std::wcerr << L"Usage: badomen fan curve rename <0-3> <new_name>\n";
+                return 2;
+            }
+            cfg.fan_curve_bank.slots[slot].name =
+                SanitizeProfileName(args[4], GetDefaultFanCurveSlot(slot).name);
+            SaveAppConfig(cfg);
+            std::wcout << L"Renamed fan curve slot [" << slot << L"] to '"
+                       << cfg.fan_curve_bank.slots[slot].name << L"'.\n";
+            return 0;
+        }
+        if (csub == L"export") {
+            if (args.size() < 4 || args.size() > 5) {
+                std::wcerr << L"Usage: badomen fan curve export <file.json> [--all]\n";
+                return 2;
+            }
+            bool export_all = false;
+            if (args.size() == 5) {
+                if (ToLower(args[4]) == L"--all") {
+                    export_all = true;
+                } else {
+                    std::wcerr << L"Unknown option '" << args[4] << L"'. Usage: badomen fan curve export <file.json> [--all]\n";
+                    return 2;
+                }
+            }
+            std::string json = export_all
+                                   ? SerializeFanCurveBankJson(cfg.fan_curve_bank)
+                                   : SerializeFanCurveProfileJson(cfg.fan_curve_bank.Active());
+            std::wstring f_err;
+            if (!ExportFanCurveFile(args[3], json, f_err)) {
+                std::wcerr << L"Export failed: " << f_err << L"\n";
+                return 1;
+            }
+            std::wcout << (export_all ? L"Exported all 4 fan curve profiles to "
+                                      : (L"Exported profile '" + cfg.fan_curve_bank.Active().name + L"' to "))
+                       << args[3] << L"\n";
+            return 0;
+        }
+        if (csub == L"import") {
+            if (args.size() < 4) {
+                std::wcerr << L"Usage: badomen fan curve import <file.json> [--slot <0-3>]\n";
+                return 2;
+            }
+            uint32_t target_slot = cfg.fan_curve_bank.active_slot;
+            bool explicit_slot = false;
+            if (args.size() > 4) {
+                if (args.size() == 6 && ToLower(args[4]) == L"--slot") {
+                    if (!ParseUIntRange(args[5], 0, static_cast<uint32_t>(kFanCurveProfileCount - 1), target_slot)) {
+                        std::wcerr << L"Invalid slot index '" << args[5] << L"' (use 0-3).\n";
+                        return 2;
+                    }
+                    explicit_slot = true;
+                } else {
+                    std::wcerr << L"Usage: badomen fan curve import <file.json> [--slot <0-3>]\n";
+                    return 2;
+                }
+            }
+            FanCurveImportResult res{};
+            std::wstring f_err;
+            if (!ImportFanCurveFile(args[3], res, f_err)) {
+                std::wcerr << L"Import failed: " << f_err << L"\n";
+                return 1;
+            }
+            if (res.is_bundle && !explicit_slot) {
+                cfg.fan_curve_bank = res.bundle;
+                cfg.fan_curve_points = cfg.fan_curve_bank.Active().points;
+                SaveAppConfig(cfg);
+                std::wcout << L"Imported 4-profile fan curve bundle (active: ["
+                           << static_cast<int>(cfg.fan_curve_bank.active_slot) << L"] "
+                           << cfg.fan_curve_bank.Active().name << L").\n";
+            } else {
+                cfg.fan_curve_bank.slots[target_slot] = res.single;
+                cfg.fan_curve_bank.active_slot = static_cast<uint8_t>(target_slot);
+                cfg.fan_curve_points = res.single.points;
+                SaveAppConfig(cfg);
+                std::wcout << L"Imported '" << res.single.name << L"' into slot ["
+                           << target_slot << L"] (" << FormatFanCurve(res.single.points) << L").\n";
+            }
+            return 0;
+        }
+        std::wcerr << L"Unknown fan curve subcommand '" << args[2] << L"'.\n";
         return 2;
     }
 
@@ -600,7 +764,6 @@ int CmdFan(const std::vector<std::wstring>& args) {
     if (!ConnectBiosOrExplain(bios)) return 1;
     OmenHardware hw(bios);
 
-    std::wstring sub = ToLower(args[1]);
     if (sub == L"get") {
         std::vector<uint32_t> rpms;
         if (hw.GetFanSpeeds(rpms, err)) {
@@ -667,11 +830,19 @@ int CmdFan(const std::vector<std::wstring>& args) {
 
     if (sub == L"set") {
         uint32_t pct = 0;
-        if (args.size() < 3 || !ParseUIntRange(args[2], 0, 100, pct)) {
+        if (args.size() < 3 || args.size() > 4 || !ParseUIntRange(args[2], 0, 100, pct)) {
             std::wcerr << L"Usage: badomen fan set <0-100> [--keepalive]\n";
             return 2;
         }
-        bool keepalive = (args.size() >= 4 && ToLower(args[3]) == L"--keepalive");
+        bool keepalive = false;
+        if (args.size() == 4) {
+            if (ToLower(args[3]) == L"--keepalive") {
+                keepalive = true;
+            } else {
+                std::wcerr << L"Unknown option '" << args[3] << L"'. Usage: badomen fan set <0-100> [--keepalive]\n";
+                return 2;
+            }
+        }
 
         FanTable table{};
         if (!hw.GetFanTable(table, err)) {
@@ -695,11 +866,23 @@ int CmdFan(const std::vector<std::wstring>& args) {
         std::wcout << L").\n";
 
         if (keepalive) {
-            std::wcout << L"Keepalive active (refreshing every 30s; Ctrl+C to stop and let BIOS resume auto)...\n";
-            while (true) {
-                Sleep(30000);
-                hw.SetFanLevels(lvls, err);
+            g_stop_requested.store(false);
+            SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
+            std::wcout << L"Keepalive active (refreshing every 25s; Ctrl+C to stop and restore BIOS Auto)...\n";
+            int ticks = 0;
+            while (!g_stop_requested.load()) {
+                Sleep(250);
+                if (++ticks >= 100 && !g_stop_requested.load()) {
+                    ticks = 0;
+                    std::wstring kerr;
+                    if (!hw.SetFanLevels(lvls, kerr)) {
+                        std::wcerr << L"Warning: keepalive fan write failed: " << kerr << L"\n";
+                    }
+                }
             }
+            std::wstring aerr;
+            hw.SetFanAuto(cfg.thermal_profile, ver, aerr);
+            std::wcout << L"\nStopped. Fans restored to BIOS Auto (" << ThermalProfileName(cfg.thermal_profile) << L").\n";
         } else {
             std::wcout << L"Note: HP BIOS resets manual fan levels to Auto after ~120s without refresh. Use --keepalive or GUI to hold.\n";
         }
@@ -707,18 +890,18 @@ int CmdFan(const std::vector<std::wstring>& args) {
     }
 
     if (sub == L"rpm") {
-        if (args.size() < 3) {
+        if (args.size() < 3 || args.size() > 5) {
             std::wcerr << L"Usage: badomen fan rpm <fan1_rpm> [fan2_rpm] [fan3_rpm]\n";
             return 2;
         }
         std::vector<uint8_t> lvls;
-        for (size_t i = 2; i < args.size() && i < 5; ++i) {
+        for (size_t i = 2; i < args.size(); ++i) {
             uint32_t rpm = 0;
             if (!ParseUIntRange(args[i], 0, 10000, rpm)) {
                 std::wcerr << L"Invalid RPM value '" << args[i] << L"'.\n";
                 return 2;
             }
-            lvls.push_back(static_cast<uint8_t>(std::min<uint32_t>(rpm / 100u, 100u)));
+            lvls.push_back(static_cast<uint8_t>(std::min<uint32_t>((rpm + 50u) / 100u, 100u)));
         }
         if (lvls.size() == 1) lvls.push_back(lvls[0]);
         AppConfig cfg{};
@@ -871,19 +1054,16 @@ int CmdGpu(const std::vector<std::wstring>& args) {
             return 0;
         }
         if (osub == L"set") {
-            if (args.size() < 5) {
+            if (args.size() != 5) {
                 std::wcerr << L"Usage: badomen gpu oc set <core_mhz> <mem_mhz>\n";
                 return 2;
             }
-            wchar_t* e1 = nullptr;
-            wchar_t* e2 = nullptr;
-            long core = wcstol(args[3].c_str(), &e1, 10);
-            long mem = wcstol(args[4].c_str(), &e2, 10);
-            if (!e1 || *e1 != L'\0' || !e2 || *e2 != L'\0') {
-                std::wcerr << L"Core and Memory offsets must be signed integers in MHz.\n";
+            int core = 0, mem = 0;
+            if (!ParseIntRange(args[3], -2000, 2000, core) || !ParseIntRange(args[4], -2000, 2000, mem)) {
+                std::wcerr << L"Core and Memory offsets must be signed integers (-2000..2000 MHz).\n";
                 return 2;
             }
-            if (!nv.SetClockOffsets(static_cast<int>(core), static_cast<int>(mem), err)) {
+            if (!nv.SetClockOffsets(core, mem, err)) {
                 std::wcerr << L"Error setting GPU clock offsets: " << err << L"\n";
                 return 1;
             }
@@ -1166,7 +1346,12 @@ int CmdPower(const std::vector<std::wstring>& args) {
 int CmdWatch(const std::vector<std::wstring>& args) {
     bool launch_gui = false;
     for (size_t i = 1; i < args.size(); ++i) {
-        if (ToLower(args[i]) == L"--launch-gui") launch_gui = true;
+        if (ToLower(args[i]) == L"--launch-gui") {
+            launch_gui = true;
+        } else {
+            std::wcerr << L"Unknown option: " << args[i] << L"\n";
+            return 2;
+        }
     }
 
     HpWmiBios bios;
@@ -1178,11 +1363,15 @@ int CmdWatch(const std::vector<std::wstring>& args) {
         return 1;
     }
 
+    g_stop_requested.store(false);
+    SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
+
     std::wcout << L"Watching HP BIOS hardware events (OMEN Key, Fn+P, Fn+F4)... Press Ctrl+C to stop.\n";
-    while (true) {
+    constexpr HRESULT kWbemTimedOut = static_cast<HRESULT>(0x00040004L);
+    while (!g_stop_requested.load()) {
         BiosEvent ev{};
         HRESULT hr = S_OK;
-        if (bios.PollEvent(ev, 1000, &hr)) {
+        if (bios.PollEvent(ev, 500, &hr)) {
             std::wcout << L"[EVENT] " << DescribeBiosEvent(ev)
                        << L" (ID=" << ev.event_id << L", Data=0x"
                        << std::hex << std::uppercase << ev.event_data << std::dec << L")\n";
@@ -1190,8 +1379,9 @@ int CmdWatch(const std::vector<std::wstring>& args) {
                 ev.event_id == bios_event::kEventHotkey &&
                 ev.event_data == bios_event::kDataOmenKey) {
                 wchar_t self_path[MAX_PATH]{};
-                if (GetModuleFileNameW(nullptr, self_path, MAX_PATH) > 0) {
-                    std::wstring dir = self_path;
+                DWORD len = GetModuleFileNameW(nullptr, self_path, MAX_PATH);
+                if (len > 0 && len < MAX_PATH) {
+                    std::wstring dir(self_path, len);
                     size_t slash = dir.find_last_of(L"\\/");
                     std::wstring gui_exe = (slash != std::wstring::npos ? dir.substr(0, slash + 1) : L"") +
                                            L"badomen-gui.exe";
@@ -1205,8 +1395,14 @@ int CmdWatch(const std::vector<std::wstring>& args) {
                     }
                 }
             }
+        } else if (hr != kWbemTimedOut && hr != S_OK) {
+            std::wcerr << L"WMI event stream interrupted (" << FormatHResult(hr) << L").\n";
+            bios.StopEventWatch();
+            return 1;
         }
     }
+    bios.StopEventWatch();
+    std::wcout << L"\nStopped watching BIOS events.\n";
     return 0;
 }
 
@@ -1237,19 +1433,31 @@ int CmdRgb(const std::vector<std::wstring>& args) {
             std::wstring opt = ToLower(args[i]);
             if (opt == L"--reverse" || opt == L"-r") {
                 cfg.reverse = true;
-            } else if ((opt == L"--speed" || opt == L"-s") && i + 1 < args.size()) {
+            } else if (opt == L"--speed" || opt == L"-s") {
+                if (i + 1 >= args.size()) {
+                    std::wcerr << L"Missing value for " << args[i] << L" (expected 1-100).\n";
+                    return 2;
+                }
                 uint32_t spd = 50;
                 if (!ParseUIntRange(args[++i], 1, 100, spd)) {
                     std::wcerr << L"Speed must be 1-100.\n";
                     return 2;
                 }
                 cfg.speed = static_cast<uint8_t>(spd);
-            } else if (opt == L"--fps" && i + 1 < args.size()) {
+            } else if (opt == L"--fps") {
+                if (i + 1 >= args.size()) {
+                    std::wcerr << L"Missing value for --fps (expected 5-30).\n";
+                    return 2;
+                }
                 if (!ParseUIntRange(args[++i], 5, 30, fps)) {
                     std::wcerr << L"FPS must be 5-30.\n";
                     return 2;
                 }
-            } else if ((opt == L"--color" || opt == L"-c") && i + 1 < args.size()) {
+            } else if (opt == L"--color" || opt == L"-c") {
+                if (i + 1 >= args.size()) {
+                    std::wcerr << L"Missing value for " << args[i] << L" (expected #RRGGBB).\n";
+                    return 2;
+                }
                 if (!ParseHexColor(args[++i], custom_col)) {
                     std::wcerr << L"Invalid hex color for --color.\n";
                     return 2;
@@ -1266,6 +1474,7 @@ int CmdRgb(const std::vector<std::wstring>& args) {
         std::wstring err;
         bool use_wmi = SUCCEEDED(bios.Connect(err));
         HidLightingDevice hid_dev{};
+        HidLampSession hid_session;
         bool use_hid = false;
 
         if (!use_wmi) {
@@ -1275,6 +1484,15 @@ int CmdRgb(const std::vector<std::wstring>& args) {
                     hid_dev = d;
                     use_hid = true;
                     break;
+                }
+            }
+            if (!use_hid) {
+                for (const auto& d : devs) {
+                    if (d.is_lamp_array && d.lamp_count > 0) {
+                        hid_dev = d;
+                        use_hid = true;
+                        break;
+                    }
                 }
             }
         }
@@ -1303,6 +1521,11 @@ int CmdRgb(const std::vector<std::wstring>& args) {
             if (hw.GetBacklight(bl, err) && !bl.enabled) {
                 hw.SetBacklight(true, bl.brightness == 0 ? 100 : bl.brightness, err);
             }
+        } else if (use_hid) {
+            if (!hid_session.Open(hid_dev, err)) {
+                std::wcerr << L"Error opening HID LampArray: " << err << L"\n";
+                return 1;
+            }
         }
         if (has_custom_color) {
             cfg.base_colors.zones.fill(custom_col);
@@ -1323,6 +1546,7 @@ int CmdRgb(const std::vector<std::wstring>& args) {
         LARGE_INTEGER freq{}, start_tick{}, now_tick{};
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&start_tick);
+        const double inv_freq = (freq.QuadPart > 0) ? (1.0 / static_cast<double>(freq.QuadPart)) : 0.0;
         const DWORD frame_ms = std::max<DWORD>(16, 1000u / fps);
         double last_temp_poll = -10.0;
         FourZoneColors last_sent{};
@@ -1330,8 +1554,7 @@ int CmdRgb(const std::vector<std::wstring>& args) {
 
         while (!g_stop_requested.load()) {
             QueryPerformanceCounter(&now_tick);
-            double elapsed = static_cast<double>(now_tick.QuadPart - start_tick.QuadPart) /
-                             static_cast<double>(freq.QuadPart);
+            double elapsed = static_cast<double>(now_tick.QuadPart - start_tick.QuadPart) * inv_freq;
 
             if (cfg.effect == RgbEffect::ThermalVitals && (elapsed - last_temp_poll) >= 1.0) {
                 last_temp_poll = elapsed;
@@ -1344,7 +1567,8 @@ int CmdRgb(const std::vector<std::wstring>& args) {
                 }
                 if (use_wmi) {
                     BiosSensors s = hw.GetBiosSensors();
-                    if (s.ir_temp_c > hottest) hottest = s.ir_temp_c;
+                    int chassis_t = (s.ir_temp_c >= 0) ? s.ir_temp_c : s.ambient_temp_c;
+                    if (chassis_t > hottest) hottest = chassis_t;
                     if (s.pch_temp_c > hottest) hottest = s.pch_temp_c;
                 }
                 if (hottest > 0) cfg.thermal_temp_c = hottest;
@@ -1355,7 +1579,7 @@ int CmdRgb(const std::vector<std::wstring>& args) {
                 if (use_wmi) {
                     hw.WriteFourZoneColorsCached(cached_buf, frame, err);
                 } else if (use_hid) {
-                    SetLampArraySolidColor(hid_dev, frame.zones[0].r, frame.zones[0].g, frame.zones[0].b, 255, err);
+                    hid_session.SetSolidColor(frame.zones[0].r, frame.zones[0].g, frame.zones[0].b, 255, err);
                 }
                 last_sent = frame;
                 have_last = true;
@@ -1366,16 +1590,52 @@ int CmdRgb(const std::vector<std::wstring>& args) {
         if (use_wmi && have_original) {
             hw.WriteFourZoneColorsCached(cached_buf, original_colors, err);
             std::wcout << L"\nStopped. Restored previous keyboard colors.\n";
+        } else if (use_hid) {
+            hid_session.Close(true);
+            std::wcout << L"\nStopped. Released HID LampArray control.\n";
         } else {
             std::wcout << L"\nStopped.\n";
         }
         return 0;
     }
 
+    // Allow `badomen rgb set <#RRGGBB>` to fall back to USB HID LampArray when WMI is unavailable.
     HpWmiBios bios;
-    if (!ConnectBiosOrExplain(bios)) return 1;
-    OmenHardware hw(bios);
     std::wstring err;
+    HRESULT wmi_hr = bios.Connect(err);
+    if (FAILED(wmi_hr)) {
+        if (sub == L"set" && args.size() == 3) {
+            RgbColor c{};
+            if (!ParseHexColor(args[2], c)) {
+                std::wcerr << L"Invalid hex color '" << args[2] << L"'. Use #RRGGBB.\n";
+                return 2;
+            }
+            auto devs = EnumerateHidLightingDevices();
+            const HidLightingDevice* target = nullptr;
+            for (const auto& d : devs) {
+                if (d.is_lamp_array && !d.is_virtual_vhf && d.lamp_count > 0) { target = &d; break; }
+            }
+            if (!target) {
+                for (const auto& d : devs) {
+                    if (d.is_lamp_array && d.lamp_count > 0) { target = &d; break; }
+                }
+            }
+            if (target) {
+                std::wstring herr;
+                if (SetLampArraySolidColor(*target, c.r, c.g, c.b, 255, herr)) {
+                    std::wcout << L"Applied RGB color via USB HID LampArray (" << target->lamp_count
+                               << L" lamps): " << FormatHexColor(c) << L"\n";
+                    return 0;
+                }
+            }
+        }
+        std::wcerr << L"Error: " << err << L"\n";
+        if (wmi_hr == static_cast<HRESULT>(0x80041003L) || wmi_hr == E_ACCESSDENIED || !IsProcessElevated()) {
+            std::wcerr << L"Hint: HP's root\\wmi BIOS interface requires an elevated (Administrator) terminal.\n";
+        }
+        return 1;
+    }
+    OmenHardware hw(bios);
 
     KeyboardLightingType kb_type = KeyboardLightingType::Unknown;
     hw.GetKeyboardLightingType(kb_type, err);
@@ -1419,12 +1679,45 @@ int CmdRgb(const std::vector<std::wstring>& args) {
         }
 
         if (!hw.SetFourZoneColors(colors, err)) {
+            if (args.size() == 3) {
+                auto devs = EnumerateHidLightingDevices();
+                const HidLightingDevice* target = nullptr;
+                for (const auto& d : devs) {
+                    if (d.is_lamp_array && !d.is_virtual_vhf && d.lamp_count > 0) { target = &d; break; }
+                }
+                if (!target) {
+                    for (const auto& d : devs) {
+                        if (d.is_lamp_array && d.lamp_count > 0) { target = &d; break; }
+                    }
+                }
+                if (target) {
+                    std::wstring herr;
+                    const RgbColor& c = colors.zones[0];
+                    if (SetLampArraySolidColor(*target, c.r, c.g, c.b, 255, herr)) {
+                        std::wcout << L"Applied RGB color via USB HID LampArray (" << target->lamp_count
+                                   << L" lamps): " << FormatHexColor(c) << L"\n";
+                        return 0;
+                    }
+                }
+            }
             std::wcerr << L"Error setting colors: " << err << L"\n";
             return 1;
         }
         BacklightState bl{};
-        if (hw.GetBacklight(bl, err) && !bl.enabled) {
-            hw.SetBacklight(true, bl.brightness == 0 ? 100 : bl.brightness, err);
+        bool bl_on = true;
+        uint8_t bl_pct = 100;
+        if (hw.GetBacklight(bl, err)) {
+            bl_pct = bl.brightness == 0 ? 100 : bl.brightness;
+            if (!bl.enabled) hw.SetBacklight(true, bl_pct, err);
+        }
+        {
+            AppConfig cfg{};
+            LoadAppConfig(cfg);
+            cfg.rgb_effect = RgbEffect::Static;
+            cfg.zone_colors = colors;
+            cfg.backlight_on = bl_on;
+            cfg.backlight_brightness = bl_pct;
+            SaveAppConfig(cfg);
         }
         std::wcout << L"Applied RGB colors: "
                    << FormatHexColor(colors.zones[0]) << L" "
@@ -1460,6 +1753,13 @@ int CmdRgb(const std::vector<std::wstring>& args) {
             std::wcerr << L"Error writing colors: " << err << L"\n";
             return 1;
         }
+        {
+            AppConfig cfg{};
+            LoadAppConfig(cfg);
+            cfg.rgb_effect = RgbEffect::Static;
+            cfg.zone_colors = colors;
+            SaveAppConfig(cfg);
+        }
         std::wcout << L"Set Zone " << idx << L" (" << ZoneDisplayName(idx)
                    << L") to " << FormatHexColor(c) << L"\n";
         return 0;
@@ -1467,7 +1767,11 @@ int CmdRgb(const std::vector<std::wstring>& args) {
 
     if (sub == L"on") {
         uint32_t level = 100;
-        if (args.size() >= 3) {
+        if (args.size() > 3) {
+            std::wcerr << L"Usage: badomen rgb on [0-100]\n";
+            return 2;
+        }
+        if (args.size() == 3) {
             if (!ParseUIntRange(args[2], 0, 100, level)) {
                 std::wcerr << L"Invalid brightness '" << args[2] << L"'. Expected 0-100.\n";
                 return 2;
@@ -1476,11 +1780,19 @@ int CmdRgb(const std::vector<std::wstring>& args) {
             BacklightState cur{};
             if (hw.GetBacklight(cur, err) && cur.brightness > 0) level = cur.brightness;
         }
+        if (level == 0) level = 100;
         if (!hw.SetBacklight(true, static_cast<uint8_t>(level), err)) {
             std::wcerr << L"Error enabling backlight: " << err << L"\n";
             return 1;
         }
-        std::wcout << L"Keyboard backlight ON (" << (level == 0 ? 100 : level) << L"%).\n";
+        {
+            AppConfig cfg{};
+            LoadAppConfig(cfg);
+            cfg.backlight_on = true;
+            cfg.backlight_brightness = static_cast<uint8_t>(level);
+            SaveAppConfig(cfg);
+        }
+        std::wcout << L"Keyboard backlight ON (" << level << L"%).\n";
         return 0;
     }
 
@@ -1491,6 +1803,13 @@ int CmdRgb(const std::vector<std::wstring>& args) {
         if (!hw.SetBacklight(false, keep, err)) {
             std::wcerr << L"Error disabling backlight: " << err << L"\n";
             return 1;
+        }
+        {
+            AppConfig cfg{};
+            LoadAppConfig(cfg);
+            cfg.backlight_on = false;
+            cfg.backlight_brightness = keep;
+            SaveAppConfig(cfg);
         }
         std::wcout << L"Keyboard backlight OFF.\n";
         return 0;
@@ -1507,6 +1826,13 @@ int CmdRgb(const std::vector<std::wstring>& args) {
             std::wcerr << L"Error setting brightness: " << err << L"\n";
             return 1;
         }
+        {
+            AppConfig cfg{};
+            LoadAppConfig(cfg);
+            cfg.backlight_on = on;
+            cfg.backlight_brightness = static_cast<uint8_t>(level);
+            SaveAppConfig(cfg);
+        }
         std::wcout << L"Keyboard brightness set to " << level << L"%.\n";
         return 0;
     }
@@ -1520,6 +1846,12 @@ int CmdRgb(const std::vector<std::wstring>& args) {
         if (!hw.SetIdleBacklight(en, err)) {
             std::wcerr << L"Error setting idle backlight timeout: " << err << L"\n";
             return 1;
+        }
+        {
+            AppConfig cfg{};
+            LoadAppConfig(cfg);
+            cfg.backlight_idle_off = en;
+            SaveAppConfig(cfg);
         }
         std::wcout << L"BIOS backlight idle control set to " << (en ? L"ON" : L"OFF") << L".\n";
         return 0;
@@ -1536,6 +1868,10 @@ int CmdRgb(const std::vector<std::wstring>& args) {
                 std::wcerr << L"Error turning backlight off: " << err << L"\n";
                 return 1;
             }
+            AppConfig cfg{};
+            LoadAppConfig(cfg);
+            cfg.backlight_on = false;
+            SaveAppConfig(cfg);
             std::wcout << L"Preset 'off' applied.\n";
             return 0;
         }
@@ -1556,8 +1892,19 @@ int CmdRgb(const std::vector<std::wstring>& args) {
             return 1;
         }
         BacklightState bl{};
-        if (hw.GetBacklight(bl, err) && !bl.enabled) {
-            hw.SetBacklight(true, bl.brightness == 0 ? 100 : bl.brightness, err);
+        uint8_t bl_pct = 100;
+        if (hw.GetBacklight(bl, err)) {
+            bl_pct = bl.brightness == 0 ? 100 : bl.brightness;
+            if (!bl.enabled) hw.SetBacklight(true, bl_pct, err);
+        }
+        {
+            AppConfig cfg{};
+            LoadAppConfig(cfg);
+            cfg.rgb_effect = RgbEffect::Static;
+            cfg.zone_colors = colors;
+            cfg.backlight_on = true;
+            cfg.backlight_brightness = bl_pct;
+            SaveAppConfig(cfg);
         }
         std::wcout << L"Preset '" << p << L"' applied.\n";
         return 0;
@@ -1575,8 +1922,15 @@ int CmdHub(const std::vector<std::wstring>& args) {
     std::wstring sub = ToLower(args[1]);
     if (sub == L"status") {
         OfficialHubStatus hs = QueryOfficialHubStatus();
-        std::wcout << L"Official OMEN Gaming Hub Status:\n";
-        std::wcout << L"  State         : " << (hs.IsEffectivelyDisabled() ? L"Disabled (OMEN Key & Fn+P free for BadOmen)" : L"Active") << L"\n";
+        std::wcout << L"Official OMEN Gaming Hub & HP Services Status:\n";
+        const wchar_t* state_str = L"Active";
+        if (hs.IsEffectivelyDisabled()) {
+            state_str = hs.disabled_by_badomen
+                            ? L"Disabled (Boot-enforced; OMEN Key & Fn+P free for BadOmen)"
+                            : L"Inactive / Not installed (Boot enforce off)";
+        }
+        std::wcout << L"  State         : " << state_str << L"\n";
+        std::wcout << L"  Boot Enforce  : " << (hs.disabled_by_badomen ? L"Enabled (config.ini)" : L"Off") << L"\n";
         std::wcout << L"  Processes     : " << hs.running_processes << L" running";
         if (!hs.running_proc_names.empty()) {
             std::wcout << L" (";
@@ -1587,12 +1941,20 @@ int CmdHub(const std::vector<std::wstring>& args) {
             std::wcout << L")";
         }
         std::wcout << L"\n";
-        std::wcout << L"  HPOmenCap Svc : "
-                   << (!hs.omencap_service_exists ? L"Not installed"
-                                                  : (hs.omencap_service_running ? L"Running"
-                                                                                : (hs.omencap_service_disabled ? L"Disabled" : L"Stopped")))
-                   << L"\n";
+        std::wcout << L"  HP Services   : " << hs.disabled_hp_services << L"/" << hs.total_hp_services
+                   << L" disabled (" << hs.running_hp_services << L" running, "
+                   << hs.enabled_hp_services << L" enabled)";
+        if (!hs.active_service_names.empty()) {
+            std::wcout << L" [Active: ";
+            for (size_t i = 0; i < hs.active_service_names.size(); ++i) {
+                if (i > 0) std::wcout << L", ";
+                std::wcout << hs.active_service_names[i];
+            }
+            std::wcout << L"]";
+        }
+        std::wcout << L"\n";
         std::wcout << L"  Sched Tasks   : " << hs.enabled_tasks << L" enabled, " << hs.disabled_tasks << L" disabled\n";
+        std::wcout << L"  UWP Bg Tasks  : " << (hs.uwp_bg_active ? L"Active (can respawn on logon)" : L"Blocked") << L"\n";
         return 0;
     }
     std::wstring err;
@@ -1601,7 +1963,7 @@ int CmdHub(const std::vector<std::wstring>& args) {
             std::wcerr << L"Error: " << err << L"\n";
             return 1;
         }
-        std::wcout << L"Official OMEN Gaming Hub background cleanly disabled (reversible via 'badomen hub enable').\n";
+        std::wcout << L"Official OMEN Hub & HP services cleanly disabled (enforced on boot; reversible via 'badomen hub enable').\n";
         return 0;
     }
     if (sub == L"enable" || sub == L"restore") {
@@ -1609,7 +1971,7 @@ int CmdHub(const std::vector<std::wstring>& args) {
             std::wcerr << L"Error: " << err << L"\n";
             return 1;
         }
-        std::wcout << L"Official OMEN Gaming Hub background cleanly restored.\n";
+        std::wcout << L"Official OMEN Hub & HP services cleanly restored.\n";
         return 0;
     }
     std::wcerr << L"Unknown hub subcommand '" << args[1] << L"'. Use: status, disable, enable.\n";
@@ -1642,8 +2004,13 @@ int CmdMonitor(const std::vector<std::wstring>& args) {
         return 0;
     }
 
+    if (sub != L"brightness" && sub != L"contrast" && sub != L"input" && sub != L"preset") {
+        std::wcerr << L"Unknown monitor subcommand '" << args[1] << L"'.\n";
+        return 2;
+    }
+
     uint32_t idx = 0;
-    if (args.size() < 4 || !ParseUIntRange(args[2], 0, 15, idx)) {
+    if (args.size() != 4 || !ParseUIntRange(args[2], 0, 15, idx)) {
         std::wcerr << L"Usage: badomen monitor " << sub << L" <index> <value>\n";
         return 2;
     }
@@ -1715,40 +2082,54 @@ int CmdPowerLimit(const std::vector<std::wstring>& args) {
     SystemInfo sys{};
     std::wstring err;
     QuerySystemInfo(sys, err);
-    OmenCapabilities caps{};
-    hw.ProbeCapabilities(caps, sys.baseboard_product);
+    SystemDesignData design{};
+    hw.GetSystemDesignData(design, sys.baseboard_product, err);
 
     std::wstring sub = ToLower(args[1]);
     if (sub == L"reset") {
-        if (!hw.SetThermalProfile(ThermalProfile::Balanced, caps.design.thermal_policy_version, true, err)) {
+        if (!hw.SetThermalProfile(ThermalProfile::Balanced, design.thermal_policy_version, true, err)) {
             std::wcerr << L"Error resetting stock power limits: " << err << L"\n";
             return 1;
         }
         std::wcout << L"Stock BIOS power limits reloaded (Balanced profile).\n";
         return 0;
     }
-    if (sub == L"set" && args.size() >= 4) {
+    if (sub == L"set" && args.size() >= 4 && args.size() <= 6) {
         uint32_t pl1 = 0, pl2 = 0, pl4 = 0, icc = 0;
         if (!ParseUIntRange(args[2], 15, 250, pl1) || !ParseUIntRange(args[3], 25, 254, pl2)) {
-            std::wcerr << L"Invalid PL1/PL2 watts.\n";
+            std::wcerr << L"Invalid PL1/PL2 watts (PL1: 15-250, PL2: 25-254).\n";
             return 2;
         }
-        bool has_pl4 = (args.size() >= 5 && ParseUIntRange(args[4], 60, 300, pl4));
-        bool has_icc = (args.size() >= 6 && ParseUIntRange(args[5], 60, 240, icc));
+        bool has_pl4 = false;
+        if (args.size() >= 5) {
+            if (!ParseUIntRange(args[4], 60, 300, pl4)) {
+                std::wcerr << L"Invalid PL4 watts '" << args[4] << L"' (expected 60-300).\n";
+                return 2;
+            }
+            has_pl4 = true;
+        }
+        bool has_icc = false;
+        if (args.size() >= 6) {
+            if (!ParseUIntRange(args[5], 60, 240, icc)) {
+                std::wcerr << L"Invalid IccMax amps '" << args[5] << L"' (expected 60-240).\n";
+                return 2;
+            }
+            has_icc = true;
+        }
 
         BiosPowerLimits lim{};
         lim.pl1_watts = static_cast<uint16_t>(pl1);
         lim.pl2_watts = static_cast<uint16_t>(pl2);
         lim.pl4_watts = has_pl4 ? static_cast<uint16_t>(pl4) : 140;
         lim.icc_max_amps = has_icc ? static_cast<uint16_t>(icc) : 140;
-        SanitizeBiosPowerLimits(lim, caps.design.shipping_adapter_watts, caps.design.two_byte_power_limit_supported);
+        SanitizeBiosPowerLimits(lim, design.shipping_adapter_watts, design.two_byte_power_limit_supported);
 
-        if (!hw.SetCpuPowerLimits(lim.pl1_watts, lim.pl2_watts, caps.design.two_byte_power_limit_supported,
+        if (!hw.SetCpuPowerLimits(lim.pl1_watts, lim.pl2_watts, design.two_byte_power_limit_supported,
                                   err, IsIntelCpuName(sys.cpu_name))) {
             std::wcerr << L"Error setting PL1/PL2: " << err << L"\n";
             return 1;
         }
-        if (has_pl4 && !hw.SetCpuPl4(lim.pl4_watts, caps.design.two_byte_power_limit_supported, err)) {
+        if (has_pl4 && !hw.SetCpuPl4(lim.pl4_watts, design.two_byte_power_limit_supported, err)) {
             std::wcerr << L"Warning: PL4 write failed: " << err << L"\n";
         }
         if (has_icc && !hw.SetCpuIccMax(lim.icc_max_amps, err)) {
@@ -1771,8 +2152,20 @@ int CmdCleanCreek(const std::vector<std::wstring>& args) {
     SystemInfo sys{};
     std::wstring err;
     QuerySystemInfo(sys, err);
-    OmenCapabilities caps{};
-    hw.ProbeCapabilities(caps, sys.baseboard_product);
+
+    // Query only the BIOS descriptors needed by CleanCreek (avoids full 12-call ProbeCapabilities).
+    SystemDesignData design{};
+    hw.GetSystemDesignData(design, sys.baseboard_product, err);
+    uint8_t fan_count = 0;
+    bool ocp = false, otp = false;
+    hw.GetFanCountAndProtection(fan_count, ocp, otp, err);
+    std::vector<FanRole> roles;
+    bool clean_creek_supported = false;
+    uint16_t clean_creek_fan_mask = 0;
+    hw.GetFanRoles(roles, clean_creek_supported, err, &clean_creek_fan_mask);
+    if (fan_count == 0 && !roles.empty()) fan_count = static_cast<uint8_t>(roles.size());
+    bool legacy_clean_creek_supported = false;
+    hw.IsLegacyCleanCreekSupported(legacy_clean_creek_supported, err);
 
     AppConfig cfg{};
     LoadAppConfig(cfg);
@@ -1796,28 +2189,31 @@ int CmdCleanCreek(const std::vector<std::wstring>& args) {
     if (sub == L"status") {
         std::wcout << L"CleanCreek Reverse-Fan Support:\n";
         std::wcout << L"  Modern Reverse-Fan : ";
-        if (caps.clean_creek_supported) {
+        if (clean_creek_supported) {
             std::wcout << L"Yes (mask 0x" << std::hex << std::uppercase
-                       << static_cast<int>(caps.clean_creek_fan_mask) << std::dec << L")\n";
+                       << static_cast<int>(clean_creek_fan_mask) << std::dec << L")\n";
         } else {
             std::wcout << L"No\n";
         }
-        std::wcout << L"  Legacy CleanCreek  : " << (caps.legacy_clean_creek_supported ? L"Yes" : L"No") << L"\n";
+        std::wcout << L"  Legacy CleanCreek  : " << (legacy_clean_creek_supported ? L"Yes" : L"No") << L"\n";
         std::wcout << L"  Interrupted Cycle  : " << (GetCleanCreekDirtyFlag() ? L"YES (run 'badomen cleancreek stop')" : L"No") << L"\n";
         std::wcout << L"  Restore Profile    : " << ThermalProfileName(restore_profile) << L"\n";
         return 0;
     }
     if (sub == L"stop") {
-        if (caps.clean_creek_supported) {
-            hw.StopModernCleanCreek(caps.fan_count, caps.clean_creek_fan_mask,
-                                    restore_profile, caps.design.thermal_policy_version, err);
+        if (clean_creek_supported) {
+            if (!hw.StopModernCleanCreek(fan_count, clean_creek_fan_mask,
+                                         restore_profile, design.thermal_policy_version, err)) {
+                std::wcerr << L"Error stopping CleanCreek: " << err << L"\n";
+                return 1;
+            }
         }
         SetCleanCreekDirtyFlag(false);
         std::wcout << L"CleanCreek stopped and BIOS Auto restored (" << ThermalProfileName(restore_profile) << L").\n";
         return 0;
     }
     if (sub == L"start") {
-        if (!caps.clean_creek_supported && !caps.legacy_clean_creek_supported) {
+        if (!clean_creek_supported && !legacy_clean_creek_supported) {
             std::wcerr << L"CleanCreek reverse-fan cleaning is not supported by this BIOS.\n";
             return 1;
         }
@@ -1826,15 +2222,18 @@ int CmdCleanCreek(const std::vector<std::wstring>& args) {
         NvmlMonitor nvml;
         SystemTelemetry tel = PollSystemTelemetry(cpu, nvml, &acpi_temp);
         BiosSensors bs = hw.GetBiosSensors();
+        auto active_ir = [&](const BiosSensors& s) -> int {
+            return design.use_board_sensor_as_ir ? s.ambient_temp_c : s.ir_temp_c;
+        };
         std::wstring reason;
         if (!CheckCleanCreekSafety(tel.on_ac_power, tel.cpu_temp_c,
-                                   tel.nv.available ? tel.nv.temp_c : -1, bs.ir_temp_c, reason)) {
+                                   tel.nv.available ? tel.nv.temp_c : -1, active_ir(bs), reason)) {
             std::wcerr << L"Safety check blocked CleanCreek: " << reason << L"\n";
             return 1;
         }
-        if (caps.clean_creek_supported) {
+        if (clean_creek_supported) {
             SetCleanCreekDirtyFlag(true);
-            if (!hw.StartModernCleanCreek(caps.fan_count, caps.clean_creek_fan_mask, 30, err)) {
+            if (!hw.StartModernCleanCreek(fan_count, clean_creek_fan_mask, 30, err)) {
                 SetCleanCreekDirtyFlag(false);
                 std::wcerr << L"Error starting CleanCreek: " << err << L"\n";
                 return 1;
@@ -1850,7 +2249,7 @@ int CmdCleanCreek(const std::vector<std::wstring>& args) {
                     tel = PollSystemTelemetry(cpu, nvml, &acpi_temp);
                     bs = hw.GetBiosSensors();
                     if (!CheckCleanCreekSafety(tel.on_ac_power, tel.cpu_temp_c,
-                                               tel.nv.available ? tel.nv.temp_c : -1, bs.ir_temp_c, reason)) {
+                                               tel.nv.available ? tel.nv.temp_c : -1, active_ir(bs), reason)) {
                         std::wcerr << L"Safety abort: " << reason << L"\n";
                         aborted = true;
                         break;
@@ -1858,8 +2257,11 @@ int CmdCleanCreek(const std::vector<std::wstring>& args) {
                 }
             }
             if (g_stop_requested.load()) aborted = true;
-            hw.StopModernCleanCreek(caps.fan_count, caps.clean_creek_fan_mask,
-                                    restore_profile, caps.design.thermal_policy_version, err);
+            if (!hw.StopModernCleanCreek(fan_count, clean_creek_fan_mask,
+                                         restore_profile, design.thermal_policy_version, err)) {
+                std::wcerr << L"Warning: failed to stop CleanCreek cleanly: " << err << L"\n";
+                return 1;
+            }
             SetCleanCreekDirtyFlag(false);
             std::wcout << (aborted ? L"CleanCreek stopped early" : L"CleanCreek complete")
                        << L". Fans restored to BIOS Auto (" << ThermalProfileName(restore_profile) << L").\n";
@@ -1963,6 +2365,86 @@ int CmdXmp() {
     return 0;
 }
 
+int CmdOptimize(const std::vector<std::wstring>& args) {
+    if (args.size() < 2) {
+        std::wcerr << L"Usage: badomen optimize scan [categories...]\n"
+                   << L"       badomen optimize clean [default|all|categories...]\n"
+                   << L"       badomen optimize ram\n"
+                   << L"Categories: wintemp, winlogs, hpjunk, browsers, launchers, shaders, recycle\n";
+        return 2;
+    }
+
+    std::wstring sub = ToLower(args[1]);
+    if (sub == L"ram" || sub == L"memory" || sub == L"boost") {
+        auto r = BoostMemoryFast();
+        std::wcout << L"RAM Boost complete in " << r.elapsed_ms << L" ms:\n";
+        std::wcout << L"  Available RAM  : " << r.avail_before_mb << L" MB -> " << r.avail_after_mb
+                   << L" MB (" << (r.freed_mb >= 0 ? L"+" : L"") << r.freed_mb << L" MB)\n";
+        std::wcout << L"  Standby List   : " << (r.standby_purged ? L"Purged" : L"Skipped (Admin required)") << L"\n";
+        std::wcout << L"  File Cache     : " << (r.file_cache_flushed ? L"Flushed" : L"Skipped (Admin required)") << L"\n";
+        std::wcout << L"  Processes      : " << r.trimmed_procs << L" trimmed, " << r.skipped_procs << L" protected/skipped\n";
+        return 0;
+    }
+
+    auto parse_mask = [&](uint32_t default_mask) -> uint32_t {
+        if (args.size() < 3) return default_mask;
+        uint32_t mask = 0;
+        for (size_t i = 2; i < args.size(); ++i) {
+            std::wstring tok = ToLower(args[i]);
+            if (tok == L"all") { mask = kAllCleanMask; continue; }
+            if (tok == L"default" || tok == L"safe") { mask |= kDefaultCleanMask; continue; }
+            CleanCategory cat = CleanCategory::WinTemp;
+            if (!ParseCleanCategoryKey(tok, cat)) {
+                std::wcerr << L"Unknown category '" << args[i]
+                           << L"'. Valid: wintemp, winlogs, hpjunk, browsers, launchers, shaders, recycle\n";
+                return 0xFFFFFFFFu;
+            }
+            mask |= (1u << static_cast<uint32_t>(cat));
+        }
+        return mask;
+    };
+
+    if (sub == L"scan") {
+        uint32_t mask = parse_mask(kAllCleanMask);
+        if (mask == 0xFFFFFFFFu) return 2;
+        auto sum = ScanOptimizerTargets(mask);
+        std::wcout << L"Optimizer Scan (" << sum.elapsed_ms << L" ms):\n";
+        for (size_t i = 0; i < kCleanCategoryCount; ++i) {
+            if ((mask & (1u << i)) == 0) continue;
+            const auto& meta = GetCleanCategoryMeta(static_cast<CleanCategory>(i));
+            const auto& cr = sum.categories[i];
+            std::wcout << L"  " << std::left << std::setw(24) << meta.name << std::right
+                       << std::setw(10) << FormatBytesHuman(cr.bytes)
+                       << L"  (" << cr.files << L" files, " << cr.elapsed_ms << L" ms)\n";
+        }
+        std::wcout << L"Total reclaimable : " << FormatBytesHuman(sum.total_bytes)
+                   << L" (" << sum.total_files << L" files)\n";
+        return 0;
+    }
+
+    if (sub == L"clean") {
+        uint32_t mask = parse_mask(kDefaultCleanMask);
+        if (mask == 0xFFFFFFFFu) return 2;
+        auto sum = CleanOptimizerTargets(mask);
+        std::wcout << L"Optimizer Clean (" << sum.elapsed_ms << L" ms):\n";
+        for (size_t i = 0; i < kCleanCategoryCount; ++i) {
+            if ((mask & (1u << i)) == 0) continue;
+            const auto& meta = GetCleanCategoryMeta(static_cast<CleanCategory>(i));
+            const auto& cr = sum.categories[i];
+            std::wcout << L"  " << std::left << std::setw(24) << meta.name << std::right
+                       << std::setw(10) << FormatBytesHuman(cr.freed_bytes)
+                       << L" freed (" << cr.deleted_files << L" deleted, " << cr.skipped_files << L" locked)\n";
+        }
+        std::wcout << L"Total freed : " << FormatBytesHuman(sum.total_freed_bytes)
+                   << L" (" << sum.total_deleted_files << L" deleted, "
+                   << sum.total_skipped_files << L" locked/skipped)\n";
+        return 0;
+    }
+
+    std::wcerr << L"Unknown optimize subcommand '" << args[1] << L"'. Use: scan, clean, ram.\n";
+    return 2;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
@@ -2003,6 +2485,7 @@ int wmain(int argc, wchar_t* argv[]) {
     if (cmd == L"llc" || cmd == L"loadline") return CmdLoadLine(args);
     if (cmd == L"xmp" || cmd == L"memxmp") return CmdXmp();
     if (cmd == L"cleancreek" || cmd == L"dust") return CmdCleanCreek(args);
+    if (cmd == L"optimize" || cmd == L"clean" || cmd == L"booster") return CmdOptimize(args);
     if (cmd == L"power" || cmd == L"winpower") return CmdPower(args);
     if (cmd == L"watch" || cmd == L"omenkey") return CmdWatch(args);
 

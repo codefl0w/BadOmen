@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cwchar>
 #include <cwctype>
 
 namespace badomen {
@@ -21,7 +23,8 @@ std::wstring ToLowerTrim(std::wstring s) {
     return s;
 }
 
-// Dynamically loaded dxva2.dll function table (avoids static dependency when unused).
+// Dynamically loaded dxva2.dll function table (thread-safe Meyers singleton; avoids
+// static dependency when unused and avoids unsafe FreeLibrary during process shutdown).
 struct Dxva2Api {
     using FnGetNum = BOOL(WINAPI*)(HMONITOR, LPDWORD);
     using FnGetPhys = BOOL(WINAPI*)(HMONITOR, DWORD, LPPHYSICAL_MONITOR);
@@ -43,20 +46,10 @@ struct Dxva2Api {
     FnSetBright set_bright = nullptr;
     FnGetContrast get_contrast = nullptr;
     FnSetContrast set_contrast = nullptr;
-    bool loaded = false;
 
-    ~Dxva2Api() {
-        if (dll) {
-            FreeLibrary(dll);
-            dll = nullptr;
-        }
-    }
-
-    bool EnsureLoaded() {
-        if (loaded) return dll != nullptr;
-        loaded = true;
-        dll = LoadLibraryW(L"dxva2.dll");
-        if (!dll) return false;
+    Dxva2Api() {
+        dll = LoadLibraryExW(L"dxva2.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!dll) return;
 
         get_num = reinterpret_cast<FnGetNum>(GetProcAddress(dll, "GetNumberOfPhysicalMonitorsFromHMONITOR"));
         get_phys = reinterpret_cast<FnGetPhys>(GetProcAddress(dll, "GetPhysicalMonitorsFromHMONITOR"));
@@ -71,15 +64,62 @@ struct Dxva2Api {
         if (!get_num || !get_phys || !destroy_phys || !get_vcp || !set_vcp) {
             FreeLibrary(dll);
             dll = nullptr;
-            return false;
         }
-        return true;
     }
+
+    bool Ready() const { return dll != nullptr; }
 };
 
-Dxva2Api& GetDxva2() {
-    static Dxva2Api api;
+const Dxva2Api& GetDxva2() {
+    static const Dxva2Api api;
     return api;
+}
+
+struct DdcBrightnessProbe {
+    bool ok = false;
+    bool via_high_level = false;
+    DWORD min_val = 0;
+    DWORD cur_val = 0;
+    DWORD max_val = 0;
+};
+
+uint32_t ComputePercentClamped(DWORD cur, DWORD mn, DWORD mx) {
+    if (mx <= mn) return 0;
+    DWORD clamped = std::clamp(cur, mn, mx);
+    double pct = 100.0 * static_cast<double>(clamped - mn) / static_cast<double>(mx - mn);
+    return static_cast<uint32_t>(std::clamp<long>(std::lround(pct), 0L, 100L));
+}
+
+// Single authoritative DDC/CI probe shared by EnumerateExternalMonitors and WithExternalMonitorHandle
+// so external monitor indices always match 1-to-1.
+DdcBrightnessProbe ProbeDdcBrightness(const Dxva2Api& api, HANDLE h) {
+    DdcBrightnessProbe p{};
+    DWORD mn = 0, cur = 0, mx = 0;
+    if (api.get_bright && api.get_bright(h, &mn, &cur, &mx) && mx > mn) {
+        p.ok = true;
+        p.via_high_level = true;
+        p.min_val = mn;
+        p.cur_val = cur;
+        p.max_val = mx;
+        return p;
+    }
+    if (api.get_vcp(h, vcp::kBrightness, nullptr, &cur, &mx) && mx > 0) {
+        p.ok = true;
+        p.via_high_level = false;
+        p.min_val = 0;
+        p.cur_val = cur;
+        p.max_val = mx;
+        return p;
+    }
+    return p;
+}
+
+// MCCS mandates 40-50ms bus turnaround between DDC/CI commands; retry once after 40ms on transient NAK.
+template <typename WriteFn>
+bool WriteDdcWithRetry(WriteFn&& fn) {
+    if (fn()) return true;
+    Sleep(40);
+    return fn();
 }
 
 struct EnumMonitorEntry {
@@ -127,8 +167,8 @@ BOOL CALLBACK MonitorEnumCb(HMONITOR hmon, HDC, LPRECT, LPARAM lp) {
 // Helper: locates the Nth DDC/CI-capable physical monitor and executes an action on its handle.
 template <typename Fn>
 bool WithExternalMonitorHandle(uint32_t target_idx, std::wstring& err, Fn&& fn) {
-    auto& api = GetDxva2();
-    if (!api.EnsureLoaded()) {
+    const auto& api = GetDxva2();
+    if (!api.Ready()) {
         err = L"dxva2.dll is unavailable on this system.";
         return false;
     }
@@ -147,17 +187,11 @@ bool WithExternalMonitorHandle(uint32_t target_idx, std::wstring& err, Fn&& fn) 
         bool ok = false;
         for (DWORD i = 0; i < count; ++i) {
             HANDLE h = phys[i].hPhysicalMonitor;
-            DWORD v_cur = 0, v_max = 0, v_min = 0;
-            bool responds = false;
-            if (api.get_bright && api.get_bright(h, &v_min, &v_cur, &v_max)) {
-                responds = true;
-            } else if (api.get_vcp(h, vcp::kBrightness, nullptr, &v_cur, &v_max)) {
-                responds = true;
-            }
-            if (!responds) continue;
+            DdcBrightnessProbe probe = ProbeDdcBrightness(api, h);
+            if (!probe.ok) continue;
 
             if (ddc_idx == target_idx) {
-                ok = fn(api, h, err);
+                ok = fn(api, h, probe, err);
                 done = true;
                 break;
             }
@@ -188,7 +222,9 @@ const wchar_t* MonitorInputName(uint8_t vcp_code) {
 
 bool ParseMonitorInput(const std::wstring& text, uint8_t& out_vcp_code) {
     std::wstring s = ToLowerTrim(text);
-    if (s == L"dp" || s == L"dp1" || s == L"displayport1") { out_vcp_code = 0x0F; return true; }
+    if (s == L"vga" || s == L"vga1") { out_vcp_code = 0x01; return true; }
+    if (s == L"dvi" || s == L"dvi1") { out_vcp_code = 0x03; return true; }
+    if (s == L"dp" || s == L"dp1" || s == L"displayport" || s == L"displayport1") { out_vcp_code = 0x0F; return true; }
     if (s == L"dp2" || s == L"displayport2") { out_vcp_code = 0x10; return true; }
     if (s == L"hdmi" || s == L"hdmi1") { out_vcp_code = 0x11; return true; }
     if (s == L"hdmi2") { out_vcp_code = 0x12; return true; }
@@ -220,8 +256,8 @@ bool ParseMonitorColorPreset(const std::wstring& text, uint8_t& out_vcp_code) {
 
 std::vector<ExternalMonitorInfo> EnumerateExternalMonitors() {
     std::vector<ExternalMonitorInfo> result;
-    auto& api = GetDxva2();
-    if (!api.EnsureLoaded()) return result;
+    const auto& api = GetDxva2();
+    if (!api.Ready()) return result;
 
     std::vector<EnumMonitorEntry> hmons;
     EnumDisplayMonitors(nullptr, nullptr, MonitorEnumCb, reinterpret_cast<LPARAM>(&hmons));
@@ -235,6 +271,11 @@ std::vector<ExternalMonitorInfo> EnumerateExternalMonitors() {
 
         for (DWORD i = 0; i < count; ++i) {
             HANDLE h = phys[i].hPhysicalMonitor;
+            DdcBrightnessProbe bprobe = ProbeDdcBrightness(api, h);
+
+            // Internal laptop panels reject DDC/CI brightness reads; skip non-DDC displays.
+            if (!bprobe.ok) continue;
+
             ExternalMonitorInfo info{};
             info.device_name = entry.device_name;
             info.width = entry.width;
@@ -242,7 +283,8 @@ std::vector<ExternalMonitorInfo> EnumerateExternalMonitors() {
             info.refresh_hz = entry.refresh_hz;
             info.is_primary = entry.is_primary;
 
-            std::wstring desc = phys[i].szPhysicalMonitorDescription;
+            size_t desc_len = wcsnlen(phys[i].szPhysicalMonitorDescription, PHYSICAL_MONITOR_DESCRIPTION_SIZE);
+            std::wstring desc(phys[i].szPhysicalMonitorDescription, desc_len);
             if (!entry.friendly_name.empty() &&
                 entry.friendly_name != L"Generic PnP Monitor" &&
                 entry.friendly_name != L"Generic Monitor") {
@@ -253,32 +295,18 @@ std::vector<ExternalMonitorInfo> EnumerateExternalMonitors() {
                 info.description = entry.device_name;
             }
 
-            DWORD b_min = 0, b_cur = 0, b_max = 0;
-            if (api.get_bright && api.get_bright(h, &b_min, &b_cur, &b_max) && b_max > b_min) {
-                info.has_brightness = true;
-                info.brightness = static_cast<uint32_t>(
-                    std::lround(100.0 * static_cast<double>(b_cur - b_min) / static_cast<double>(b_max - b_min)));
-                info.brightness_max = 100;
-            } else if (api.get_vcp(h, vcp::kBrightness, nullptr, &b_cur, &b_max) && b_max > 0) {
-                info.has_brightness = true;
-                info.brightness = static_cast<uint32_t>(
-                    std::lround(100.0 * static_cast<double>(b_cur) / static_cast<double>(b_max)));
-                info.brightness_max = 100;
-            }
-
-            // Internal laptop panels reject DDC/CI brightness reads; skip non-DDC displays.
-            if (!info.has_brightness) continue;
+            info.has_brightness = true;
+            info.brightness = ComputePercentClamped(bprobe.cur_val, bprobe.min_val, bprobe.max_val);
+            info.brightness_max = 100;
 
             DWORD c_min = 0, c_cur = 0, c_max = 0;
             if (api.get_contrast && api.get_contrast(h, &c_min, &c_cur, &c_max) && c_max > c_min) {
                 info.has_contrast = true;
-                info.contrast = static_cast<uint32_t>(
-                    std::lround(100.0 * static_cast<double>(c_cur - c_min) / static_cast<double>(c_max - c_min)));
+                info.contrast = ComputePercentClamped(c_cur, c_min, c_max);
                 info.contrast_max = 100;
             } else if (api.get_vcp(h, vcp::kContrast, nullptr, &c_cur, &c_max) && c_max > 0) {
                 info.has_contrast = true;
-                info.contrast = static_cast<uint32_t>(
-                    std::lround(100.0 * static_cast<double>(c_cur) / static_cast<double>(c_max)));
+                info.contrast = ComputePercentClamped(c_cur, 0, c_max);
                 info.contrast_max = 100;
             }
 
@@ -305,13 +333,19 @@ std::vector<ExternalMonitorInfo> EnumerateExternalMonitors() {
 
 bool SetExternalMonitorBrightness(uint32_t monitor_index, uint32_t percent, std::wstring& err) {
     uint32_t pct = std::min<uint32_t>(percent, 100);
-    return WithExternalMonitorHandle(monitor_index, err, [&](Dxva2Api& api, HANDLE h, std::wstring& e) {
-        DWORD mn = 0, cur = 0, mx = 0;
-        if (api.get_bright && api.set_bright && api.get_bright(h, &mn, &cur, &mx) && mx > mn) {
-            DWORD val = mn + static_cast<DWORD>(std::lround(static_cast<double>(pct) / 100.0 * static_cast<double>(mx - mn)));
-            if (api.set_bright(h, val)) return true;
+    return WithExternalMonitorHandle(monitor_index, err, [&](const Dxva2Api& api, HANDLE h, const DdcBrightnessProbe& probe, std::wstring& e) {
+        if (probe.via_high_level && api.set_bright && probe.max_val > probe.min_val) {
+            DWORD val = probe.min_val + static_cast<DWORD>(std::lround(
+                static_cast<double>(pct) / 100.0 * static_cast<double>(probe.max_val - probe.min_val)));
+            if (WriteDdcWithRetry([&] { return api.set_bright(h, val) != FALSE; })) return true;
         }
-        if (api.set_vcp(h, vcp::kBrightness, pct)) return true;
+        DWORD vcp_max = (probe.max_val > 0 && !probe.via_high_level) ? probe.max_val : 100u;
+        if (probe.via_high_level) {
+            DWORD vc = 0, vm = 0;
+            if (api.get_vcp(h, vcp::kBrightness, nullptr, &vc, &vm) && vm > 0) vcp_max = vm;
+        }
+        DWORD scaled = static_cast<DWORD>(std::lround(static_cast<double>(pct) / 100.0 * static_cast<double>(vcp_max)));
+        if (WriteDdcWithRetry([&] { return api.set_vcp(h, vcp::kBrightness, scaled) != FALSE; })) return true;
         e = L"Monitor rejected DDC/CI brightness write.";
         return false;
     });
@@ -319,22 +353,28 @@ bool SetExternalMonitorBrightness(uint32_t monitor_index, uint32_t percent, std:
 
 bool SetExternalMonitorContrast(uint32_t monitor_index, uint32_t percent, std::wstring& err) {
     uint32_t pct = std::min<uint32_t>(percent, 100);
-    return WithExternalMonitorHandle(monitor_index, err, [&](Dxva2Api& api, HANDLE h, std::wstring& e) {
+    return WithExternalMonitorHandle(monitor_index, err, [&](const Dxva2Api& api, HANDLE h, const DdcBrightnessProbe&, std::wstring& e) {
         DWORD mn = 0, cur = 0, mx = 0;
         if (api.get_contrast && api.set_contrast && api.get_contrast(h, &mn, &cur, &mx) && mx > mn) {
             DWORD val = mn + static_cast<DWORD>(std::lround(static_cast<double>(pct) / 100.0 * static_cast<double>(mx - mn)));
-            if (api.set_contrast(h, val)) return true;
+            if (WriteDdcWithRetry([&] { return api.set_contrast(h, val) != FALSE; })) return true;
         }
-        if (api.set_vcp(h, vcp::kContrast, pct)) return true;
+        DWORD vcp_max = 100;
+        DWORD vc = 0, vm = 0;
+        if (api.get_vcp(h, vcp::kContrast, nullptr, &vc, &vm) && vm > 0) vcp_max = vm;
+        DWORD scaled = static_cast<DWORD>(std::lround(static_cast<double>(pct) / 100.0 * static_cast<double>(vcp_max)));
+        if (WriteDdcWithRetry([&] { return api.set_vcp(h, vcp::kContrast, scaled) != FALSE; })) return true;
         e = L"Monitor rejected DDC/CI contrast write.";
         return false;
     });
 }
 
 bool SetExternalMonitorVcp(uint32_t monitor_index, uint8_t vcp_code, uint32_t value, std::wstring& err) {
-    return WithExternalMonitorHandle(monitor_index, err, [&](Dxva2Api& api, HANDLE h, std::wstring& e) {
-        if (api.set_vcp(h, vcp_code, value)) return true;
-        e = L"Monitor rejected DDC/CI VCP write (code 0x" + std::to_wstring(vcp_code) + L").";
+    return WithExternalMonitorHandle(monitor_index, err, [&](const Dxva2Api& api, HANDLE h, const DdcBrightnessProbe&, std::wstring& e) {
+        if (WriteDdcWithRetry([&] { return api.set_vcp(h, vcp_code, value) != FALSE; })) return true;
+        wchar_t hex[16]{};
+        swprintf_s(hex, L"0x%02X", static_cast<unsigned>(vcp_code));
+        e = L"Monitor rejected DDC/CI VCP write (code " + std::wstring(hex) + L").";
         return false;
     });
 }

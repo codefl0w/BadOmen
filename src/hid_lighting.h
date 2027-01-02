@@ -36,9 +36,35 @@ bool SetLampArraySolidColor(
     uint8_t g,
     uint8_t b,
     uint8_t intensity,
-    std::wstring& err);
+    std::wstring& err,
+    bool take_control = true);
 
 // Releases autonomous mode on a LampArray device (returns control to firmware/Windows).
 bool SetLampArrayAutonomous(const HidLightingDevice& dev, bool autonomous, std::wstring& err);
+
+// Persistent RAII session for zero-allocation, flicker-free HID LampArray animations.
+// Opens the device once, takes host control once, streams frames, and restores autonomous mode on close.
+class HidLampSession {
+public:
+    HidLampSession() = default;
+    ~HidLampSession();
+
+    HidLampSession(const HidLampSession&) = delete;
+    HidLampSession& operator=(const HidLampSession&) = delete;
+
+    bool Open(const HidLightingDevice& dev, std::wstring& err);
+    bool SetSolidColor(uint8_t r, uint8_t g, uint8_t b, uint8_t intensity, std::wstring& err);
+    void Close(bool restore_autonomous = true);
+    bool IsOpen() const { return handle_ != nullptr; }
+
+private:
+    HidLightingDevice dev_{};
+    void* handle_ = nullptr;
+    void* preparsed_ = nullptr;
+    uint16_t range_link_collection_ = 0;
+    uint16_t control_link_collection_ = 0;
+    bool control_is_button_ = false;
+    std::vector<uint8_t> report_buf_;
+};
 
 }  // namespace badomen

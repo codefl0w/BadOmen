@@ -16,8 +16,6 @@ namespace badomen {
 
 namespace {
 
-constexpr double kPi = 3.14159265358979323846;
-
 // Physical horizontal center of each WMI zone index (0..3) across an OMEN/Victus keyboard:
 //   zone 0 = Right / Numpad (x = 0.95)
 //   zone 1 = Center         (x = 0.60)
@@ -25,8 +23,13 @@ constexpr double kPi = 3.14159265358979323846;
 //   zone 3 = WASD           (x = 0.25)
 constexpr double kZonePhysicalX[4] = {0.95, 0.60, 0.05, 0.25};
 
-std::wstring ToLower(std::wstring s) {
-    for (wchar_t& c : s) c = static_cast<wchar_t>(towlower(c));
+std::wstring NormalizeEffectKey(const std::wstring& input) {
+    std::wstring s;
+    s.reserve(input.size());
+    for (wchar_t c : input) {
+        if (std::iswspace(c) || c == L'_' || c == L'-') continue;
+        s.push_back(static_cast<wchar_t>(std::towlower(c)));
+    }
     return s;
 }
 
@@ -77,7 +80,7 @@ const wchar_t* RgbEffectName(RgbEffect effect) {
 }
 
 bool ParseRgbEffect(const std::wstring& text, RgbEffect& out) {
-    std::wstring s = ToLower(text);
+    std::wstring s = NormalizeEffectKey(text);
     if (s == L"static" || s == L"off" || s == L"none") { out = RgbEffect::Static; return true; }
     if (s == L"wave" || s == L"rainbow" || s == L"rainbowwave") { out = RgbEffect::RainbowWave; return true; }
     if (s == L"breathe" || s == L"breathing" || s == L"pulse") { out = RgbEffect::Breathing; return true; }
@@ -86,7 +89,10 @@ bool ParseRgbEffect(const std::wstring& text, RgbEffect& out) {
     if (s == L"fire" || s == L"flame" || s == L"ember") { out = RgbEffect::Fire; return true; }
     if (s == L"cyber" || s == L"cyberwave" || s == L"vapor" || s == L"neon") { out = RgbEffect::CyberWave; return true; }
     if (s == L"starlight" || s == L"sparkle" || s == L"twinkle" || s == L"stars") { out = RgbEffect::Starlight; return true; }
-    if (s == L"thermal" || s == L"vitals" || s == L"temp" || s == L"temperature") { out = RgbEffect::ThermalVitals; return true; }
+    if (s == L"thermal" || s == L"thermalvitals" || s == L"vitals" || s == L"temp" || s == L"temperature") {
+        out = RgbEffect::ThermalVitals;
+        return true;
+    }
     return false;
 }
 
@@ -144,13 +150,22 @@ RgbColor TemperatureToColor(int temp_c) {
     return kRed;
 }
 
+double RgbSpeedRate(uint8_t speed) {
+    // Speed multiplier: speed=50 -> 1.0x, speed=1 -> 0.216x, speed=100 -> 2.5x.
+    double spd_clamped = std::clamp(static_cast<double>(speed), 1.0, 100.0);
+    return 0.2 + (spd_clamped / 50.0) * 0.8 +
+           (spd_clamped > 50.0 ? ((spd_clamped - 50.0) / 50.0) * 0.7 : 0.0);
+}
+
 FourZoneColors EvaluateRgbAnimation(const RgbAnimConfig& cfg, double t_sec) {
+    double safe_t = std::isfinite(t_sec) ? t_sec : 0.0;
+    return EvaluateRgbAnimationAtPhase(cfg, safe_t * RgbSpeedRate(cfg.speed));
+}
+
+FourZoneColors EvaluateRgbAnimationAtPhase(const RgbAnimConfig& cfg, double phase_sec) {
     FourZoneColors out = cfg.base_colors;
 
-    // Speed multiplier: speed=50 -> 1.0x, speed=10 -> 0.25x, speed=100 -> 2.5x.
-    double spd_clamped = std::clamp(static_cast<double>(cfg.speed), 1.0, 100.0);
-    double rate = 0.2 + (spd_clamped / 50.0) * 0.8 + (spd_clamped > 50.0 ? ((spd_clamped - 50.0) / 50.0) * 0.7 : 0.0);
-    double t = t_sec * rate;
+    double t = std::isfinite(phase_sec) ? phase_sec : 0.0;
     double dir = cfg.reverse ? -1.0 : 1.0;
 
     switch (cfg.effect) {
@@ -190,9 +205,12 @@ FourZoneColors EvaluateRgbAnimation(const RgbAnimConfig& cfg, double t_sec) {
             // Larson scanner sweeping smoothly across [0.0, 1.0] and back.
             double pos = 0.5 - 0.5 * std::cos(t * 2.4);
             if (cfg.reverse) pos = 1.0 - pos;
-            RgbColor beam = IsNearBlack(cfg.base_colors.zones[3])
-                                ? RgbColor{255, 12, 28}
-                                : cfg.base_colors.zones[3];
+            RgbColor beam{255, 12, 28};
+            if (!IsNearBlack(cfg.base_colors.zones[3])) {
+                beam = cfg.base_colors.zones[3];
+            } else if (!IsNearBlack(cfg.base_colors.zones[0])) {
+                beam = cfg.base_colors.zones[0];
+            }
             for (size_t z = 0; z < 4; ++z) {
                 double dist = kZonePhysicalX[z] - pos;
                 double glow = std::exp(-(dist * dist) / (2.0 * 0.16 * 0.16));
@@ -263,16 +281,22 @@ FourZoneColors EvaluateRgbAnimation(const RgbAnimConfig& cfg, double t_sec) {
         }
 
         case RgbEffect::ThermalVitals: {
+            if (cfg.thermal_temp_c <= 0) {
+                // Missing telemetry: subtle neutral slate-blue breathing so it never mimics cool 40 C.
+                double shimmer = 0.5 + 0.5 * std::sin(t * 1.2);
+                out.zones.fill(ScaleRgb({72, 112, 185}, 0.55 + 0.35 * shimmer));
+                return out;
+            }
             RgbColor col = TemperatureToColor(cfg.thermal_temp_c);
-            double factor = 1.0;
-            if (cfg.thermal_temp_c >= 88) {
-                // Subtle overheat alert pulse at >= 88 C.
-                double pulse = 0.5 + 0.5 * std::sin(t * 5.0);
-                factor = 0.45 + 0.55 * pulse;
-            } else {
-                // Gentle living shimmer so the user knows live telemetry is active.
-                double shimmer = 0.5 + 0.5 * std::sin(t * 1.4);
-                factor = 0.88 + 0.12 * shimmer;
+            double shimmer = 0.5 + 0.5 * std::sin(t * 1.4);
+            double normal_factor = 0.88 + 0.12 * shimmer;
+            double factor = normal_factor;
+            if (cfg.thermal_temp_c >= 86) {
+                // Smoothly blend into overheat alert pulse across 86..90 C to avoid abrupt jumps at 88 C.
+                double blend = Clamp01((static_cast<double>(cfg.thermal_temp_c) - 85.0) / 5.0);
+                double pulse = 0.5 + 0.5 * std::sin(t * 4.5);
+                double alert_factor = 0.45 + 0.55 * pulse;
+                factor = normal_factor + (alert_factor - normal_factor) * blend;
             }
             out.zones.fill(ScaleRgb(col, factor));
             return out;

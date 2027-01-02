@@ -30,6 +30,7 @@ Reference implementation: [src/omen_hw.h](../src/omen_hw.h), [src/omen_hw.cpp](.
 | Set GPU MUX Mode | `0x00000002` | `0x52` (82) | `4` | `hpqBIOSInt4` | Verified on hardware |
 | Chassis / Lightbar Support | `0x00020008` | `0x01` (1) | `0` | `hpqBIOSInt4` | Observed in IL only |
 | Fan Count & OCP/OTP Flags | `0x00020008` | `0x10` (16) | `4` | `hpqBIOSInt4` | Verified on hardware |
+| Get Memory XMP Info | `0x00020008` | `0x18` (24) | `4` | `hpqBIOSInt128` | Verified in IL / implemented |
 | Set Thermal Profile | `0x00020008` | `0x1A` (26) | `4` | `hpqBIOSInt4` | Verified on hardware |
 | Get GPU Power (cTGP/PPAB) | `0x00020008` | `0x21` (33) | `4` | `hpqBIOSInt4` | Verified on hardware |
 | Set GPU Power (cTGP/PPAB) | `0x00020008` | `0x22` (34) | `4` | `hpqBIOSInt4` | Verified on hardware |
@@ -46,10 +47,10 @@ Reference implementation: [src/omen_hw.h](../src/omen_hw.h), [src/omen_hw.cpp](.
 | Get BIOS Fan Step Table | `0x00020008` | `0x2F` (47) | `4` | `hpqBIOSInt128` | Verified on hardware |
 | Get BIOS Undervolt State | `0x00020008` | `0x30` (48) | `4` | `hpqBIOSInt4` | Observed in IL only |
 | Set Backlight Idle Control | `0x00020008` | `0x31` (49) | `4` | `hpqBIOSInt4` | Verified on hardware |
-| Desktop Set Fan Level | `0x00020008` | `0x32` (50) | `128` | `hpqBIOSInt4` | Observed in IL only |
+| Desktop Set Fan Level | `0x00020008` | `0x32` (50) | `128` | `hpqBIOSInt4` | Verified in IL / implemented |
 | Get / Set EasterEgg Mode | `0x00020008` | `0x33` / `0x34` | `0` / `4` | `hpqBIOSInt4` | Observed in IL only |
 | Get Thermal Throttling | `0x00020008` | `0x35` (53) | `4` | `hpqBIOSInt128` | Verified on hardware |
-| Get LoadLine | `0x00020008` | `0x36` (54) | `4` | `hpqBIOSInt128` | Observed in IL only |
+| Get LoadLine | `0x00020008` | `0x36` (54) | `4` | `hpqBIOSInt128` | Verified in IL / implemented |
 | Set Power Limits (2-Byte) / IccMax / LoadLine | `0x00020008` | `0x37` (55) | `128` | `hpqBIOSInt4` | Verified in IL / implemented |
 | Legacy RGB Support Probe | `0x00020009` | `0x01` (1) | `0` | `hpqBIOSInt128` | Verified in IL / implemented |
 | Get 4-Zone / 1-Zone RGB Colors | `0x00020009` | `0x02` (2) | `4` | `hpqBIOSInt128` | Verified on hardware |
@@ -318,7 +319,7 @@ Gated by `SystemDesignData[9]` (`load_line_levels = byte[9] & 0x0F`, `default_lo
 
 Verified from `DeviceLibSingletonModel.CheckMemoryOCByWMI` and `GetXMPMemorySpeedData`:
 
-- **Input**: `Size = 1`, `{0x00}`
+- **Input**: `Size = 4`, `{0x00, 0x00, 0x00, 0x00}` (1-byte `{0x00}` padded to the minimum 4-byte bucket per [wmi-transport.md](wmi-transport.md))
 - **Output**: `hpqBIOSInt128`:
   - `data[0]`: Active XMP mode index
   - `data[2]`: `1` = HP-certified XMP memory module detected
@@ -428,7 +429,5 @@ These commands were identified while auditing OMEN Gaming Hub `1101.2612.3.0` as
 | `0x00000001` | `0x10` | `GetBornOnDateAsync` | Read factory manufacturing ("born-on") date (`hpqBIOSInt128`) |
 | `0x00020008` | `0x01` | `IsKingstonFuryLightingSupport` / `BiosLightBarWmiCmd_GetPlatformSupport` | Query chassis / lightbar / Kingston Fury RAM lighting support (`Size=0`, `hpqBIOSInt4`) |
 | `0x00020008` | `0x30` | `AutoUnderVoltageControlViewModel.GetBIOSState` | Query BIOS undervolt capability/lock state (`Size=4`, `hpqBIOSInt4`, returns 4 status bytes) |
-| `0x00020008` | `0x32` | `PerformanceControlHelper.DtSetFanLevel` | Desktop OMEN fan level write (laptops use `0x2E`) |
 | `0x00020008` | `0x33` / `0x34` | `EasterEggHelper.GetEasterEggModeWMI` / `SetEasterEggModeWMI` | Query/toggle HP firmware easter-egg mode (`Size=0`/`4`, `hpqBIOSInt4`) |
-| `0x00020008` | `0x36` / `0x37` | `PerformanceControlHelper.GetLoadLine` / `SetLoadLine` | Read (`0x36`, `hpqBIOSInt128`) and write (`0x37`) CPU Load-Line calibration parameters |
 | `0x00020009` | `0x06` / `0x07` | `OmenHsaClient.BiosWmiCmd_GetLedAnimation` / `SetLedAnimation` | Hardware-driven blinking/breathing/color-cycle chassis lighting on desktop/Noctali platforms |

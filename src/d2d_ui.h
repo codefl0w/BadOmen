@@ -112,6 +112,7 @@ public:
     bool Initialize();
     void Resize(UINT width_px, UINT height_px);
     void DiscardTarget();
+    void ReleaseResources();
 
     bool BeginFrame(HWND hwnd, HDC paint_dc, float dpi, bool alpha_backdrop = false);
     void EndFrame();

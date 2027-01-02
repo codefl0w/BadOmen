@@ -9,6 +9,7 @@
 namespace badomen {
 
 constexpr size_t kFanCurvePointCount = 5;
+constexpr size_t kFanCurveProfileCount = 4;
 constexpr uint8_t kFanCurveMinTempC = 30;
 constexpr uint8_t kFanCurveMaxTempC = 95;
 constexpr uint8_t kFanCurveMinTempGapC = 4;
@@ -60,6 +61,47 @@ uint8_t EvaluateFanCurveRaw(const FanCurvePoints& pts, int temp_c);
 std::wstring FormatFanCurve(const FanCurvePoints& pts);
 bool ParseFanCurve(const std::wstring& text, FanCurvePoints& out);
 
+// Multi-profile custom fan curve bank (4 named editable slots) + JSON import/export.
+struct FanCurveProfile {
+    std::wstring name;
+    FanCurvePoints points = GetFanCurvePreset(FanCurvePreset::Balanced);
+
+    bool operator==(const FanCurveProfile&) const = default;
+};
+
+struct FanCurveProfileBank {
+    uint8_t active_slot = 1;  // 0..3
+    std::array<FanCurveProfile, kFanCurveProfileCount> slots{};
+
+    FanCurveProfile& Active() {
+        return slots[active_slot < kFanCurveProfileCount ? active_slot : 0];
+    }
+    const FanCurveProfile& Active() const {
+        return slots[active_slot < kFanCurveProfileCount ? active_slot : 0];
+    }
+};
+
+struct FanCurveImportResult {
+    bool ok = false;
+    bool is_bundle = false;  // true if JSON contained multiple "profiles" slots
+    FanCurveProfile single{};
+    FanCurveProfileBank bundle{};
+    std::wstring error;
+};
+
+FanCurveProfile GetDefaultFanCurveSlot(size_t slot_idx);
+FanCurveProfileBank GetDefaultFanCurveBank();
+std::wstring SanitizeProfileName(const std::wstring& raw, const std::wstring& fallback);
+
+// Shareable JSON serialization & parsing (zero external JSON library).
+std::string SerializeFanCurveProfileJson(const FanCurveProfile& profile);
+std::string SerializeFanCurveBankJson(const FanCurveProfileBank& bank);
+FanCurveImportResult ParseFanCurveImportText(const std::string& utf8_content);
+
+// File I/O helpers (UTF-8, max 64 KB safety limit).
+bool ExportFanCurveFile(const std::wstring& path, const std::string& utf8_content, std::wstring& err);
+bool ImportFanCurveFile(const std::wstring& path, FanCurveImportResult& out, std::wstring& err);
+
 struct FanCurveSensorReading {
     int temp_c = -1;
     bool has_cpu_temp = false;
@@ -104,6 +146,7 @@ private:
     int last_trigger_temp_c_ = 0;
     bool has_ewma_cpu_ = false;
     double ewma_cpu_c_ = 0.0;
+    int invalid_cpu_ticks_ = 0;
     bool has_ewma_other_ = false;
     double ewma_other_c_ = 0.0;
     int smoothed_temp_c_ = 0;
@@ -163,6 +206,7 @@ public:
 private:
     bool has_ewma_cpu_ = false;
     double ewma_cpu_c_ = 0.0;
+    int invalid_cpu_ticks_ = 0;
     int cpu_step_ = -1;
     int gpu_step_ = -1;
     int ir_step_ = -1;

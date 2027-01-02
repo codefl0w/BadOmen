@@ -79,11 +79,14 @@ private:
     bool last_on_ac_ = true;
 
     bool battery_eco_active_ = false;
+    bool user_overrode_battery_eco_ = false;
+    bool user_overrode_battery_hz_ = false;
     ThermalProfile saved_ac_profile_ = ThermalProfile::Balanced;
     uint32_t saved_ac_hz_ = 0;
 
     bool game_boost_active_ = false;
     ThermalProfile pre_boost_profile_ = ThermalProfile::Balanced;
+    ThermalProfile active_boost_profile_ = ThermalProfile::Unknown;
     std::wstring active_game_exe_;
 };
 

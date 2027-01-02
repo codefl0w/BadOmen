@@ -110,6 +110,10 @@ private:
     uint16_t last_written_pl1_ = 0;
     GpuPowerState last_written_gpu_{};
     bool has_written_gpu_ = false;
+    GpuPowerState user_base_gp_{};
+    bool has_user_base_gp_ = false;
+    GpuPowerState ir_clipped_gp_{};
+    bool has_ir_clipped_gp_ = false;
     uint16_t last_written_pl4_ = 0;
     bool has_written_pl4_ = false;
 
@@ -124,6 +128,7 @@ private:
     bool pch_overheating_ = false;
     bool vrm_overheating_ = false;
     int consec_throttle_ticks_ = 0;
+    bool cpu_throttle_active_ = false;
     uint32_t tick_count_ = 0;
     PowerClipReason last_clip_reason_ = PowerClipReason::None;
 };

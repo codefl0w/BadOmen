@@ -12,7 +12,7 @@ HP's BIOS WMI `0x20008 / 0x23` sensor table exposes chassis/skin IR, PCH, and VR
 
 ### Setup & Query
 
-1. Dynamically `LoadLibraryW(L"pdh.dll")` and resolve:
+1. Dynamically load `pdh.dll` via `LoadLibraryExW(L"pdh.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)` (prevents CWD DLL hijacking when elevated) and resolve:
    - `PdhOpenQueryW`
    - `PdhAddEnglishCounterW` (**critical**: always use the English-name function, not `PdhAddCounterW`, so wildcard paths work identically on non-English Windows installations such as Turkish, German, or Japanese)
    - `PdhCollectQueryData`
@@ -41,7 +41,7 @@ HP's BIOS WMI `0x20008 / 0x23` sensor table exposes chassis/skin IR, PCH, and VR
 
 ## 2. NVIDIA GPU Telemetry (`nvml.dll`)
 
-Dynamically load `nvml.dll` (fallback `C:\Windows\System32\nvml.dll`) via `LoadLibraryW` / `GetProcAddress`. No CUDA SDK or static `.lib` is needed.
+Dynamically load `nvml.dll` via `LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)` / `GetProcAddress`. No CUDA SDK or static `.lib` is needed.
 
 ### Resolved C ABI Symbols
 
@@ -186,22 +186,56 @@ SMBIOS `SMBIOSMemoryType` codes: `20`=DDR, `21`=DDR2, `24`=DDR3, `26`=DDR4, `30`
 
 ---
 
-## 7. Recommended Software Fan Curve Control Algorithm
+## 7. Recommended Software Fan Curve & Auto-Fan Control Algorithms
 
-Because HP BIOS WMI `0x20008 / 0x2E` only accepts discrete target fan levels (not a curve uploaded to EC flash), custom fan curves run as a lightweight host control loop:
+Because HP BIOS WMI `0x20008 / 0x2E` only accepts discrete target fan levels (not a curve uploaded to EC flash), software fan control runs as a lightweight host loop in two modes:
 
-1. **Sensor Fusion**: Pick the maximum valid reading (`15..115 C`) across:
-   - CPU temperature (ACPI thermal zone via `pdh.dll`)
-   - NVIDIA GPU temperature (`nvml.dll`)
-   - BIOS IR / skin (`0x23` ID `0`), VRM (`ID 3`), and PCH (`ID 2`)
+### 7.1 Custom 5-Point Fan Curve (`FanCurveController::UpdateSensors`)
+
+1. **Multi-Sensor Asymmetric Smoothing**:
+   - **CPU temp** (`pdh.dll`): Asymmetric EWMA (`alpha = 0.08` rising, `alpha = 0.45` falling) rejects brief 1-2s Ryzen/Intel boost spikes while decaying quickly after load ends.
+   - **GPU temp** (`nvml.dll`): Fast EWMA (`alpha = 0.60`), automatically cleared whenever the dGPU enters Runtime D3 sleep (`-1`) so stale gaming temps never pin fans high.
+   - **Chassis IR / Skin (`0x23` ID `0` or Board ID `1`)**: Independent floor ramp from `42..50 C` (`45%..85%`) so a hot chassis still ramps airflow even when silicon temps sit below curve knees.
 2. **Piecewise Linear Interpolation**: Maintain 5 monotonic `(temp_c, fan_pct)` points (`30..95 C`, minimum `4 C` spacing between adjacent points, non-decreasing percentages).
-3. **Hard Thermal Safety Floors** (always override user curve):
-   - `temp_c >= 86 C`: clamp target fan speed to **at least `75%`**.
-   - `temp_c >= 92 C`: force **`100%`** immediately, bypassing hysteresis.
+3. **Hard Thermal Safety Floors & Fail-Safe** (always override user curve):
+   - Raw `CPU` or `GPU >= 86 C`: clamp target fan speed to **at least `75%`**.
+   - Raw `CPU` or `GPU >= 92 C`, or raw `Chassis IR >= 52 C`: force **`100%`** immediately, bypassing EWMA and hysteresis.
+   - All sensors invalid/unavailable: fail-safe to **`>= 50%`** rather than commanding low/zero RPM.
 4. **Hysteresis & Ramp-Down Damping**:
    - Ramp **up** immediately whenever target increases by `>= 2%` (or hits `100%`).
    - Ramp **down** only after temperature drops at least `2 C` below the last trigger temperature (or raw delta `>= 6%`), stepping down by at most `8%` per tick to prevent audible fan hunting.
-5. **EC Watchdog & Clean Exit**:
-   - Map final percentage through the laptop's BIOS fan table (`0x20008 / 0x2F`) and send via `0x20008 / 0x2E`.
-   - Re-send at least every **25 seconds** even if the target did not change so the EC's ~120s watchdog does not reset fans to BIOS Auto.
-   - Always call `SetFanAuto(...)` on normal app exit, `WM_ENDSESSION`, or user disable.
+
+### 7.2 3-Sensor Dual-Threshold Auto Engine (`SwFanController`)
+
+Modeled on HP's `SwFanControl.FanControlTuning` for software-fan-capable laptops in Auto mode:
+
+- Evaluates independent High/Low hysteresis step tables for **CPU (asymmetric EWMA)**, **GPU (raw, cleared on D3 sleep)**, and **Chassis IR (raw)**, taking the highest demanded speed (`Balanced` caps quietly and allows true `0 RPM` idle when sensors are valid and cool; `Performance` and `Unleashed` scale up to profile ceilings).
+- Enforces instantaneous raw emergency overrides (`CPU >= 95 C`, `GPU >= 88 C`, or `Chassis IR >= 54 C` -> `100%` `Safety`) and a `>= 50%` fail-safe when all sensors are missing.
+
+### 7.3 Watchdog & Clean Exit
+
+- Map the final percentage or target 100-RPM level through the laptop's BIOS fan table (`0x20008 / 0x2F`) and send via `0x20008 / 0x2E`.
+- Re-send at least every **25 seconds** even if the target did not change so the EC's ~120s watchdog does not reset fans to BIOS Auto.
+- Always call `SetFanAuto(...)` on normal app exit, `WM_ENDSESSION`, or user disable.
+
+---
+
+## 8. HP OMEN System Optimizer (`SystemCleanerLib` & `GameBoosterLib`) Analysis
+
+Reference implementation: [src/optimizer.h](../src/optimizer.h), [src/optimizer.cpp](../src/optimizer.cpp).
+
+Decompiling `SystemCleanerLib.dll` and `HP.Omen.GameBoosterLib.dll` from OMEN Gaming Hub (`1101.2612.3.0`) reveals both its exact cleanup targets and why HP's implementation is slow and resource-heavy:
+
+- **Windows & HP Temp Targets**: `%LOCALAPPDATA%\Temp`, `%WINDIR%\Temp`, `%WINDIR%\ServiceProfiles\NetworkService\AppData\Local\Temp`, `%WINDIR%\SoftwareDistribution\Download`, `%PROGRAMDATA%\Microsoft\Windows\WER`, `%WINDIR%\Logs`, `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpnidm`, `%LOCALAPPDATA%\Microsoft\TokenBroker\Cache`, `C:\hp\footprints`, plus Recycle Bin (`SHEmptyRecycleBinW`).
+- **Browser & Game Launcher Targets**: Chrome/Edge (`Cache`, `GPUCache`, `Media Cache`, `Service Worker`, `Crashpad\reports`, `GrShaderCache`, `ShaderCache`), Firefox (`cache2`, `jumpListCache`, `thumbnails`, `startupCache`), Steam, Epic Games (`Saved\Logs`, `webcache*`), Battle.net (`Cache`, `BrowserCache\GPUCache`), and Origin/EA.
+- **Memory Booster (`GameBoosterLib.SystemOptimizer.MemoryOptimizer`)**:
+  - Flushes the OS file cache via `NtSetSystemInformation(SystemFileCacheInformation = 21, {min=-1, max=-1})` with `SeIncreaseQuotaPrivilege`.
+  - Purges the OS Standby List via `NtSetSystemInformation(SystemMemoryListInformation = 80, MemoryPurgeStandbyList = 4)` with `SeProfileSingleProcessPrivilege`.
+  - Calls `psapi.dll!EmptyWorkingSet` on non-whitelisted processes.
+- **Why Official OMEN Optimizer Is Slow**:
+  1. Coordinates 3 processes over named pipes (`HP.Omen.SystemOptimizer.BG` / `DesktopApp` / `UI`).
+  2. Allocates a `FileObject` list for every scanned file and writes path dumps to `Program Files\HP\SystemOptimizerResult`, then re-scans folders three times per clean.
+  3. Uses `Shell.Application` COM automation to iterate every Recycle Bin item instead of `SHQueryRecycleBinW`.
+  4. **Busy-spin bug in `MemoryOptimizer.FreeMem`**: Retries failed `EmptyWorkingSet` calls **1,000,000 times** in a tight loop per protected process (`while (!flag && num < 1000000)`).
+
+BadOmen replaces this with a single-pass, post-order `O(depth)`-RAM streaming `FindFirstFileExW` walker (`FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH`, `\\?\` long paths, strict root validation + `FILE_ATTRIBUTE_REPARSE_POINT` symlink/junction checks on both root and child entries), deliberately excludes dangerous official-Hub paths (`TokenBroker\Cache`, `Notifications\wpnidm`, and wholesale `Windows\Logs` servicing trees), uses native `SHQueryRecycleBinW`/`SHEmptyRecycleBinW`, and runs a single-pass non-spinning `NtSetSystemInformation` + `EmptyWorkingSet` booster that skips active windows, watched games, audio, and security processes.

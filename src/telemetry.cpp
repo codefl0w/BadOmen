@@ -15,8 +15,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
 #include <cwctype>
-#include <set>
 #include <vector>
 
 namespace badomen {
@@ -113,6 +113,25 @@ std::wstring ToLower(std::wstring s) {
     return s;
 }
 
+HMODULE LoadSystemDll(const wchar_t* name) {
+    return LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+
+HMODULE LoadNvmlDll() {
+    HMODULE mod = LoadSystemDll(L"nvml.dll");
+    if (mod) return mod;
+
+    // Fallback for legacy pre-DCH NVIDIA installations under %ProgramFiles%\NVIDIA Corporation\NVSMI.
+    wchar_t pf[MAX_PATH]{};
+    DWORD n = GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        std::wstring full = std::wstring(pf, n) + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+        mod = LoadLibraryExW(
+            full.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+    return mod;
+}
+
 }  // namespace
 
 bool IsNvidiaPciHardwareId(const std::wstring& hwid) {
@@ -138,18 +157,29 @@ NvDevicePowerState ClassifyDevicePowerState(
 }
 
 NvmlMonitor::NvmlMonitor() {
-    cfgmgr_dll_ = LoadLibraryW(L"cfgmgr32.dll");
+    cfgmgr_dll_ = LoadSystemDll(L"cfgmgr32.dll");
+    if (cfgmgr_dll_) {
+        HMODULE cm = static_cast<HMODULE>(cfgmgr_dll_);
+        fn_cm_status_ = reinterpret_cast<void*>(GetProcAddress(cm, "CM_Get_DevNode_Status"));
+        fn_cm_reg_prop_ = reinterpret_cast<void*>(GetProcAddress(cm, "CM_Get_DevNode_Registry_PropertyW"));
+    }
     has_nv_pci_ = FindNvidiaDevInst();
 
-    // Never call nvmlInit while the dGPU is asleep in Runtime D3 (avoids waking it in Hybrid mode).
-    NvDevicePowerState pstate = has_nv_pci_ ? QueryPowerState() : NvDevicePowerState::Unknown;
-    if (pstate == NvDevicePowerState::ActiveD0 || pstate == NvDevicePowerState::Unknown) {
+    // Never call nvmlInit while the dGPU is asleep (or power state unknown on a known
+    // NVIDIA PCI device, e.g. cold boot in D3cold) so Hybrid/Optimus dGPU is never woken.
+    if (has_nv_pci_) {
+        if (QueryPowerState() == NvDevicePowerState::ActiveD0) {
+            EnsureNvmlInit();
+        }
+    } else {
         EnsureNvmlInit();
     }
 }
 
 NvmlMonitor::~NvmlMonitor() {
     ShutdownNvml();
+    fn_cm_status_ = nullptr;
+    fn_cm_reg_prop_ = nullptr;
     if (cfgmgr_dll_) {
         FreeLibrary(static_cast<HMODULE>(cfgmgr_dll_));
         cfgmgr_dll_ = nullptr;
@@ -176,10 +206,12 @@ bool NvmlMonitor::FindNvidiaDevInst() {
             reg_type != REG_MULTI_SZ) {
             continue;
         }
+        const size_t max_chars = std::min<size_t>(buf.size(), req_bytes / sizeof(wchar_t));
         const wchar_t* p = buf.data();
-        const wchar_t* end = buf.data() + (req_bytes / sizeof(wchar_t));
+        const wchar_t* end = buf.data() + max_chars;
         while (p < end && *p) {
-            std::wstring entry(p);
+            size_t len = wcsnlen(p, static_cast<size_t>(end - p));
+            std::wstring entry(p, len);
             if (IsNvidiaPciHardwareId(entry)) {
                 nv_devinst_ = static_cast<uint32_t>(dev_data.DevInst);
                 // Cache friendly device description so Sleeping (D3) still shows the GPU name.
@@ -188,14 +220,15 @@ bool NvmlMonitor::FindNvidiaDevInst() {
                     DWORD dt = 0, db = 0;
                     if (SetupDiGetDeviceRegistryPropertyW(
                             info, &dev_data, SPDRP_DEVICEDESC, &dt,
-                            reinterpret_cast<PBYTE>(desc), sizeof(desc), &db) && desc[0]) {
+                            reinterpret_cast<PBYTE>(desc),
+                            static_cast<DWORD>(sizeof(desc) - sizeof(wchar_t)), &db) && desc[0]) {
                         cached_name_ = desc;
                     }
                 }
                 found = true;
                 break;
             }
-            p += entry.size() + 1;
+            p += len + 1;
         }
         if (found) break;
     }
@@ -204,16 +237,14 @@ bool NvmlMonitor::FindNvidiaDevInst() {
 }
 
 NvDevicePowerState NvmlMonitor::QueryPowerState() {
-    if (!cfgmgr_dll_) return NvDevicePowerState::Unknown;
+    if (!fn_cm_status_ || !fn_cm_reg_prop_) return NvDevicePowerState::Unknown;
     if (!has_nv_pci_) {
         has_nv_pci_ = FindNvidiaDevInst();
         if (!has_nv_pci_) return NvDevicePowerState::Unknown;
     }
 
-    HMODULE cm = static_cast<HMODULE>(cfgmgr_dll_);
-    auto pStatus = reinterpret_cast<FnCmGetDevNodeStatus>(GetProcAddress(cm, "CM_Get_DevNode_Status"));
-    auto pRegProp = reinterpret_cast<FnCmGetDevNodeRegPropW>(GetProcAddress(cm, "CM_Get_DevNode_Registry_PropertyW"));
-    if (!pStatus || !pRegProp) return NvDevicePowerState::Unknown;
+    auto pStatus = reinterpret_cast<FnCmGetDevNodeStatus>(fn_cm_status_);
+    auto pRegProp = reinterpret_cast<FnCmGetDevNodeRegPropW>(fn_cm_reg_prop_);
 
     ULONG dev_status = 0;
     ULONG problem = 0;
@@ -237,17 +268,20 @@ NvDevicePowerState NvmlMonitor::QueryPowerState() {
         return NvDevicePowerState::Unknown;
     }
 
+    // Cold-boot D3cold GPUs can report PowerDeviceUnspecified (0) before first D0 power IRP.
+    if (pd.PD_MostRecentPowerState == PowerDeviceUnspecified) {
+        return NvDevicePowerState::SleepingD3;
+    }
+
     return ClassifyDevicePowerState(dev_status, problem, static_cast<uint32_t>(pd.PD_MostRecentPowerState));
 }
 
 bool NvmlMonitor::EnsureNvmlInit() {
     if (ready_) return true;
     if (nvml_init_failed_) return false;
+    if (next_init_retry_ms_ != 0 && GetTickCount64() < next_init_retry_ms_) return false;
 
-    HMODULE mod = LoadLibraryW(L"nvml.dll");
-    if (!mod) {
-        mod = LoadLibraryW(L"C:\\Windows\\System32\\nvml.dll");
-    }
+    HMODULE mod = LoadNvmlDll();
     if (!mod) {
         nvml_init_failed_ = true;
         return false;
@@ -259,105 +293,137 @@ bool NvmlMonitor::EnsureNvmlInit() {
     if (!get_count) get_count = reinterpret_cast<FnNvmlGetCount>(GetProcAddress(mod, "nvmlDeviceGetCount"));
     auto get_handle = reinterpret_cast<FnNvmlGetHandle>(GetProcAddress(mod, "nvmlDeviceGetHandleByIndex_v2"));
     if (!get_handle) get_handle = reinterpret_cast<FnNvmlGetHandle>(GetProcAddress(mod, "nvmlDeviceGetHandleByIndex"));
+    auto shutdown = reinterpret_cast<FnNvmlShutdown>(GetProcAddress(mod, "nvmlShutdown"));
 
     if (!init || !get_count || !get_handle || init() != kNvmlSuccess) {
         FreeLibrary(mod);
-        nvml_init_failed_ = true;
+        // Transient driver reload / MUX switch can recover later; apply cooldown instead of permanent latch.
+        next_init_retry_ms_ = GetTickCount64() + 10000ULL;
         return false;
     }
 
     unsigned int count = 0;
     nvmlDevice_t dev = nullptr;
     if (get_count(&count) != kNvmlSuccess || count == 0 || get_handle(0, &dev) != kNvmlSuccess || !dev) {
-        auto shutdown = reinterpret_cast<FnNvmlShutdown>(GetProcAddress(mod, "nvmlShutdown"));
         if (shutdown) shutdown();
         FreeLibrary(mod);
-        nvml_init_failed_ = true;
+        next_init_retry_ms_ = GetTickCount64() + 10000ULL;
         return false;
     }
 
+    // Cache static GPU name & driver version once per init (zero per-tick queries/allocs).
+    auto get_name = reinterpret_cast<FnNvmlGetName>(GetProcAddress(mod, "nvmlDeviceGetName"));
+    auto get_driver = reinterpret_cast<FnNvmlGetDriver>(GetProcAddress(mod, "nvmlSystemGetDriverVersion"));
+    if (get_name) {
+        char name_buf[96]{};
+        if (get_name(dev, name_buf, sizeof(name_buf)) == kNvmlSuccess) {
+            cached_name_ = AnsiToWide(name_buf);
+        }
+    }
+    if (get_driver) {
+        char drv_buf[80]{};
+        if (get_driver(drv_buf, sizeof(drv_buf)) == kNvmlSuccess) {
+            cached_driver_ = AnsiToWide(drv_buf);
+        }
+    }
+
+    fn_nvml_shutdown_ = reinterpret_cast<void*>(shutdown);
+    fn_nvml_temp_ = reinterpret_cast<void*>(GetProcAddress(mod, "nvmlDeviceGetTemperature"));
+    fn_nvml_util_ = reinterpret_cast<void*>(GetProcAddress(mod, "nvmlDeviceGetUtilizationRates"));
+    fn_nvml_power_ = reinterpret_cast<void*>(GetProcAddress(mod, "nvmlDeviceGetPowerUsage"));
+    void* plim = reinterpret_cast<void*>(GetProcAddress(mod, "nvmlDeviceGetEnforcedPowerLimit"));
+    if (!plim) plim = reinterpret_cast<void*>(GetProcAddress(mod, "nvmlDeviceGetPowerManagementLimit"));
+    fn_nvml_plim_ = plim;
+    fn_nvml_clock_ = reinterpret_cast<void*>(GetProcAddress(mod, "nvmlDeviceGetClockInfo"));
+    fn_nvml_mem_ = reinterpret_cast<void*>(GetProcAddress(mod, "nvmlDeviceGetMemoryInfo"));
+
     dll_ = mod;
     device_ = dev;
+    next_init_retry_ms_ = 0;
     ready_ = true;
     return true;
 }
 
 void NvmlMonitor::ShutdownNvml() {
     if (dll_) {
-        HMODULE mod = static_cast<HMODULE>(dll_);
-        if (ready_) {
-            auto shutdown = reinterpret_cast<FnNvmlShutdown>(GetProcAddress(mod, "nvmlShutdown"));
-            if (shutdown) shutdown();
+        if (ready_ && fn_nvml_shutdown_) {
+            auto shutdown = reinterpret_cast<FnNvmlShutdown>(fn_nvml_shutdown_);
+            shutdown();
         }
-        FreeLibrary(mod);
+        FreeLibrary(static_cast<HMODULE>(dll_));
         dll_ = nullptr;
         device_ = nullptr;
         ready_ = false;
     }
+    fn_nvml_shutdown_ = nullptr;
+    fn_nvml_temp_ = nullptr;
+    fn_nvml_util_ = nullptr;
+    fn_nvml_power_ = nullptr;
+    fn_nvml_plim_ = nullptr;
+    fn_nvml_clock_ = nullptr;
+    fn_nvml_mem_ = nullptr;
 }
 
 bool NvmlMonitor::Poll(NvidiaTelemetry& out) {
     out = NvidiaTelemetry{};
 
     // Guard against waking a Runtime-D3 sleeping dGPU in Hybrid/Optimus mode.
-    NvDevicePowerState pstate = has_nv_pci_ ? QueryPowerState() : NvDevicePowerState::Unknown;
-    if (pstate == NvDevicePowerState::SleepingD3) {
-        out.available = false;
-        out.sleeping = true;
-        out.name = cached_name_;
-        out.driver_version = cached_driver_;
-        return false;
-    }
-    if (pstate == NvDevicePowerState::Disabled) {
-        out.available = false;
-        out.sleeping = false;
-        return false;
+    if (has_nv_pci_) {
+        NvDevicePowerState pstate = QueryPowerState();
+        if (pstate == NvDevicePowerState::SleepingD3 ||
+            (pstate == NvDevicePowerState::Unknown && fn_cm_reg_prop_ != nullptr)) {
+            out.available = false;
+            out.sleeping = true;
+            out.name = cached_name_;
+            out.driver_version = cached_driver_;
+            return false;
+        }
+        if (pstate == NvDevicePowerState::Disabled) {
+            out.available = false;
+            out.sleeping = false;
+            return false;
+        }
     }
 
     if (!EnsureNvmlInit() || !dll_ || !device_) return false;
 
-    HMODULE mod = static_cast<HMODULE>(dll_);
-    auto get_name = reinterpret_cast<FnNvmlGetName>(GetProcAddress(mod, "nvmlDeviceGetName"));
-    auto get_driver = reinterpret_cast<FnNvmlGetDriver>(GetProcAddress(mod, "nvmlSystemGetDriverVersion"));
-    auto get_temp = reinterpret_cast<FnNvmlGetTemp>(GetProcAddress(mod, "nvmlDeviceGetTemperature"));
-    auto get_util = reinterpret_cast<FnNvmlGetUtil>(GetProcAddress(mod, "nvmlDeviceGetUtilizationRates"));
-    auto get_power = reinterpret_cast<FnNvmlGetPower>(GetProcAddress(mod, "nvmlDeviceGetPowerUsage"));
-    auto get_plim = reinterpret_cast<FnNvmlGetPowerLimit>(GetProcAddress(mod, "nvmlDeviceGetEnforcedPowerLimit"));
-    auto get_clock = reinterpret_cast<FnNvmlGetClock>(GetProcAddress(mod, "nvmlDeviceGetClockInfo"));
-    auto get_mem = reinterpret_cast<FnNvmlGetMem>(GetProcAddress(mod, "nvmlDeviceGetMemoryInfo"));
+    auto get_temp = reinterpret_cast<FnNvmlGetTemp>(fn_nvml_temp_);
+    auto get_util = reinterpret_cast<FnNvmlGetUtil>(fn_nvml_util_);
+    auto get_power = reinterpret_cast<FnNvmlGetPower>(fn_nvml_power_);
+    auto get_plim = reinterpret_cast<FnNvmlGetPowerLimit>(fn_nvml_plim_);
+    auto get_clock = reinterpret_cast<FnNvmlGetClock>(fn_nvml_clock_);
+    auto get_mem = reinterpret_cast<FnNvmlGetMem>(fn_nvml_mem_);
 
-    out.available = true;
-    out.sleeping = false;
-    if (get_name) {
-        char name_buf[96]{};
-        if (get_name(device_, name_buf, sizeof(name_buf)) == kNvmlSuccess) {
-            out.name = AnsiToWide(name_buf);
-            cached_name_ = out.name;
+    bool any_ok = false;
+    bool gpu_lost = false;
+    auto check_rc = [&](nvmlReturn_t rc) -> bool {
+        if (rc == kNvmlSuccess) {
+            any_ok = true;
+            return true;
         }
-    }
-    if (get_driver) {
-        char drv_buf[80]{};
-        if (get_driver(drv_buf, sizeof(drv_buf)) == kNvmlSuccess) {
-            out.driver_version = AnsiToWide(drv_buf);
-            cached_driver_ = out.driver_version;
+        // 1=UNINITIALIZED, 15=GPU_IS_LOST, 16=RESET_REQUIRED
+        if (rc == 1 || rc == 15 || rc == 16) {
+            gpu_lost = true;
         }
-    }
+        return false;
+    };
+
     if (get_temp) {
         unsigned int t = 0;
-        if (get_temp(device_, kNvmlTemperatureGpu, &t) == kNvmlSuccess) {
+        if (check_rc(get_temp(device_, kNvmlTemperatureGpu, &t))) {
             out.temp_c = static_cast<int>(t);
         }
     }
-    if (get_util) {
+    if (!gpu_lost && get_util) {
         nvmlUtilization_t u{};
-        if (get_util(device_, &u) == kNvmlSuccess) {
+        if (check_rc(get_util(device_, &u))) {
             out.gpu_util_pct = static_cast<int>(u.gpu);
             out.mem_util_pct = static_cast<int>(u.memory);
         }
     }
-    if (get_power) {
+    if (!gpu_lost && get_power) {
         unsigned int mw = 0;
-        if (get_power(device_, &mw) == kNvmlSuccess) {
+        if (check_rc(get_power(device_, &mw))) {
             double w = static_cast<double>(mw) / 1000.0;
             // Filter sporadic NVML overflow spikes (matches HP NvidiaGPU.UpdatePowerAndPCIE).
             if (w <= 600.0) {
@@ -368,28 +434,41 @@ bool NvmlMonitor::Poll(NvidiaTelemetry& out) {
             }
         }
     }
-    if (get_plim) {
+    if (!gpu_lost && get_plim) {
         unsigned int mw = 0;
-        if (get_plim(device_, &mw) == kNvmlSuccess && mw > 0) {
+        if (check_rc(get_plim(device_, &mw)) && mw > 0) {
             out.power_limit_watts = static_cast<double>(mw) / 1000.0;
         }
     }
-    if (get_clock) {
+    if (!gpu_lost && get_clock) {
         unsigned int mhz = 0;
-        if (get_clock(device_, kNvmlClockGraphics, &mhz) == kNvmlSuccess) {
+        if (check_rc(get_clock(device_, kNvmlClockGraphics, &mhz))) {
             out.core_clock_mhz = static_cast<int>(mhz);
         }
-        if (get_clock(device_, kNvmlClockMem, &mhz) == kNvmlSuccess) {
+        if (!gpu_lost && check_rc(get_clock(device_, kNvmlClockMem, &mhz))) {
             out.mem_clock_mhz = static_cast<int>(mhz);
         }
     }
-    if (get_mem) {
+    if (!gpu_lost && get_mem) {
         nvmlMemory_t mem{};
-        if (get_mem(device_, &mem) == kNvmlSuccess) {
+        if (check_rc(get_mem(device_, &mem))) {
             out.vram_used_mb = mem.used / (1024ULL * 1024ULL);
             out.vram_total_mb = mem.total / (1024ULL * 1024ULL);
         }
     }
+
+    if (gpu_lost || !any_ok) {
+        // Handle became stale across Sleep/Resume, TDR, or MUX switch: reset for clean re-init.
+        ShutdownNvml();
+        next_init_retry_ms_ = GetTickCount64() + 5000ULL;
+        out = NvidiaTelemetry{};
+        return false;
+    }
+
+    out.available = true;
+    out.sleeping = false;
+    out.name = cached_name_;
+    out.driver_version = cached_driver_;
     return true;
 }
 
@@ -425,7 +504,7 @@ double CpuUsageSampler::Sample() {
 }
 
 int ConvertAcpiKelvinToCelsius(double raw_kelvin) {
-    if (raw_kelvin <= 0.0) return -1;
+    if (!std::isfinite(raw_kelvin) || raw_kelvin <= 0.0) return -1;
     double c = (raw_kelvin > 1000.0) ? (raw_kelvin / 10.0 - 273.15) : (raw_kelvin - 273.15);
     int ci = static_cast<int>(std::lround(c));
     if (ci < 15 || ci > 115) return -1;
@@ -438,14 +517,15 @@ AcpiThermalMonitor::AcpiThermalMonitor() {
     using FnCollect = PDH_STATUS(WINAPI*)(PDH_HQUERY);
     using FnClose = PDH_STATUS(WINAPI*)(PDH_HQUERY);
 
-    HMODULE mod = LoadLibraryW(L"pdh.dll");
+    HMODULE mod = LoadSystemDll(L"pdh.dll");
     if (!mod) return;
 
     auto pOpen = reinterpret_cast<FnOpen>(GetProcAddress(mod, "PdhOpenQueryW"));
     auto pAddEn = reinterpret_cast<FnAddEn>(GetProcAddress(mod, "PdhAddEnglishCounterW"));
     auto pCollect = reinterpret_cast<FnCollect>(GetProcAddress(mod, "PdhCollectQueryData"));
+    auto pGetArr = reinterpret_cast<void*>(GetProcAddress(mod, "PdhGetFormattedCounterArrayW"));
     auto pClose = reinterpret_cast<FnClose>(GetProcAddress(mod, "PdhCloseQuery"));
-    if (!pOpen || !pAddEn || !pCollect || !pClose) {
+    if (!pOpen || !pAddEn || !pCollect || !pGetArr || !pClose) {
         FreeLibrary(mod);
         return;
     }
@@ -470,31 +550,36 @@ AcpiThermalMonitor::AcpiThermalMonitor() {
     dll_ = mod;
     query_ = q;
     counter_ = c;
+    fn_collect_ = reinterpret_cast<void*>(pCollect);
+    fn_get_arr_ = pGetArr;
+    fn_close_ = reinterpret_cast<void*>(pClose);
     ready_ = true;
 }
 
 AcpiThermalMonitor::~AcpiThermalMonitor() {
     if (dll_) {
-        using FnClose = PDH_STATUS(WINAPI*)(PDH_HQUERY);
-        auto pClose = reinterpret_cast<FnClose>(GetProcAddress(static_cast<HMODULE>(dll_), "PdhCloseQuery"));
-        if (pClose && query_) pClose(static_cast<PDH_HQUERY>(query_));
+        if (fn_close_ && query_) {
+            using FnClose = PDH_STATUS(WINAPI*)(PDH_HQUERY);
+            reinterpret_cast<FnClose>(fn_close_)(static_cast<PDH_HQUERY>(query_));
+        }
         FreeLibrary(static_cast<HMODULE>(dll_));
         dll_ = nullptr;
         query_ = nullptr;
         counter_ = nullptr;
+        fn_collect_ = nullptr;
+        fn_get_arr_ = nullptr;
+        fn_close_ = nullptr;
         ready_ = false;
     }
 }
 
 int AcpiThermalMonitor::SampleMaxTempC() {
-    if (!ready_ || !dll_ || !query_ || !counter_) return -1;
+    if (!ready_ || !fn_collect_ || !fn_get_arr_ || !query_ || !counter_) return -1;
     using FnCollect = PDH_STATUS(WINAPI*)(PDH_HQUERY);
     using FnGetArr = PDH_STATUS(WINAPI*)(PDH_HCOUNTER, DWORD, LPDWORD, LPDWORD, PPDH_FMT_COUNTERVALUE_ITEM_W);
 
-    HMODULE mod = static_cast<HMODULE>(dll_);
-    auto pCollect = reinterpret_cast<FnCollect>(GetProcAddress(mod, "PdhCollectQueryData"));
-    auto pGetArr = reinterpret_cast<FnGetArr>(GetProcAddress(mod, "PdhGetFormattedCounterArrayW"));
-    if (!pCollect || !pGetArr) return -1;
+    auto pCollect = reinterpret_cast<FnCollect>(fn_collect_);
+    auto pGetArr = reinterpret_cast<FnGetArr>(fn_get_arr_);
 
     if (pCollect(static_cast<PDH_HQUERY>(query_)) != ERROR_SUCCESS) return -1;
 
@@ -503,8 +588,10 @@ int AcpiThermalMonitor::SampleMaxTempC() {
     PDH_STATUS st = pGetArr(static_cast<PDH_HCOUNTER>(counter_), PDH_FMT_DOUBLE, &buf_sz, &count, nullptr);
     if (st != static_cast<PDH_STATUS>(PDH_MORE_DATA) || buf_sz == 0 || count == 0) return -1;
 
-    std::vector<uint8_t> buf(buf_sz);
-    auto* items = reinterpret_cast<PPDH_FMT_COUNTERVALUE_ITEM_W>(buf.data());
+    if (scratch_buf_.size() < buf_sz) {
+        scratch_buf_.resize(buf_sz);
+    }
+    auto* items = reinterpret_cast<PPDH_FMT_COUNTERVALUE_ITEM_W>(scratch_buf_.data());
     if (pGetArr(static_cast<PDH_HCOUNTER>(counter_), PDH_FMT_DOUBLE, &buf_sz, &count, items) != ERROR_SUCCESS) {
         return -1;
     }
@@ -564,8 +651,9 @@ bool QueryPrimaryDisplayMode(DisplayModeInfo& out) {
     out.height = cur.dmPelsHeight;
     out.current_hz = cur.dmDisplayFrequency;
 
-    std::set<uint32_t> rates;
-    rates.insert(cur.dmDisplayFrequency);
+    std::vector<uint32_t> rates;
+    rates.reserve(8);
+    rates.push_back(cur.dmDisplayFrequency);
 
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
@@ -574,11 +662,13 @@ bool QueryPrimaryDisplayMode(DisplayModeInfo& out) {
             dm.dmPelsHeight == cur.dmPelsHeight &&
             dm.dmBitsPerPel == cur.dmBitsPerPel &&
             dm.dmDisplayFrequency > 0) {
-            rates.insert(dm.dmDisplayFrequency);
+            rates.push_back(dm.dmDisplayFrequency);
         }
     }
 
-    out.supported_hz.assign(rates.begin(), rates.end());
+    std::sort(rates.begin(), rates.end());
+    rates.erase(std::unique(rates.begin(), rates.end()), rates.end());
+    out.supported_hz = std::move(rates);
     return true;
 }
 
@@ -639,7 +729,7 @@ bool ParseWinPowerOverlay(const std::wstring& text, WinPowerOverlay& out) {
 
 bool GetWinPowerOverlay(WinPowerOverlay& out) {
     out = WinPowerOverlay::Unknown;
-    HMODULE mod = LoadLibraryW(L"powrprof.dll");
+    HMODULE mod = LoadSystemDll(L"powrprof.dll");
     if (!mod) return false;
 
     bool ok = false;
@@ -682,7 +772,7 @@ bool SetWinPowerOverlay(WinPowerOverlay mode, std::wstring& err) {
             return false;
     }
 
-    HMODULE mod = LoadLibraryW(L"powrprof.dll");
+    HMODULE mod = LoadSystemDll(L"powrprof.dll");
     if (!mod) {
         err = L"Failed to load powrprof.dll.";
         return false;

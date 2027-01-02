@@ -25,6 +25,69 @@ constexpr float kPi = 3.14159265358979323846f;
 
 ULONG_PTR g_gdiplus_token = 0;
 int g_gdiplus_refs = 0;
+Gdiplus::Font* g_shared_fonts[9]{};
+Gdiplus::StringFormat* g_shared_formats[3][3]{};
+
+void DestroySharedGdiplusObjects() {
+    for (int a = 0; a < 3; ++a) {
+        for (int v = 0; v < 3; ++v) {
+            delete g_shared_formats[a][v];
+            g_shared_formats[a][v] = nullptr;
+        }
+    }
+    for (auto*& f : g_shared_fonts) {
+        delete f;
+        f = nullptr;
+    }
+}
+
+void CreateSharedGdiplusObjects() {
+    auto make_font = [](FontRole role, const wchar_t* family, float px_size, int style) {
+        Gdiplus::FontFamily ff(family);
+        if (ff.GetLastStatus() != Gdiplus::Ok) {
+            Gdiplus::FontFamily fallback(role == FontRole::Mono ? L"Consolas" : L"Segoe UI");
+            g_shared_fonts[static_cast<size_t>(role)] =
+                new Gdiplus::Font(&fallback, px_size, style, Gdiplus::UnitPixel);
+        } else {
+            g_shared_fonts[static_cast<size_t>(role)] =
+                new Gdiplus::Font(&ff, px_size, style, Gdiplus::UnitPixel);
+        }
+    };
+
+    const wchar_t* ui_font = L"Segoe UI";
+    make_font(FontRole::Brand,      ui_font, 19.0f, Gdiplus::FontStyleBold);
+    make_font(FontRole::PageTitle,  ui_font, 20.5f, Gdiplus::FontStyleBold);
+    make_font(FontRole::Section,    ui_font, 11.0f, Gdiplus::FontStyleBold);
+    make_font(FontRole::Body,       ui_font, 13.0f, Gdiplus::FontStyleRegular);
+    make_font(FontRole::BodyBold,   ui_font, 13.0f, Gdiplus::FontStyleBold);
+    make_font(FontRole::Small,      ui_font, 11.5f, Gdiplus::FontStyleRegular);
+    make_font(FontRole::SmallBold,  ui_font, 11.5f, Gdiplus::FontStyleBold);
+    make_font(FontRole::GaugeValue, ui_font, 20.0f, Gdiplus::FontStyleBold);
+    make_font(FontRole::Mono,       L"Cascadia Mono", 11.5f, Gdiplus::FontStyleRegular);
+
+    const Gdiplus::StringAlignment h_aligns[3] = {
+        Gdiplus::StringAlignmentNear,
+        Gdiplus::StringAlignmentCenter,
+        Gdiplus::StringAlignmentFar,
+    };
+    const Gdiplus::StringAlignment v_aligns[3] = {
+        Gdiplus::StringAlignmentNear,
+        Gdiplus::StringAlignmentCenter,
+        Gdiplus::StringAlignmentFar,
+    };
+    for (int a = 0; a < 3; ++a) {
+        for (int v = 0; v < 3; ++v) {
+            auto* fmt = new Gdiplus::StringFormat(Gdiplus::StringFormat::GenericTypographic());
+            fmt->SetFormatFlags(fmt->GetFormatFlags() |
+                                Gdiplus::StringFormatFlagsNoWrap |
+                                Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+            fmt->SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+            fmt->SetAlignment(h_aligns[a]);
+            fmt->SetLineAlignment(v_aligns[v]);
+            g_shared_formats[a][v] = fmt;
+        }
+    }
+}
 
 bool AcquireGdiplus() {
     if (g_gdiplus_refs == 0) {
@@ -32,6 +95,7 @@ bool AcquireGdiplus() {
         if (Gdiplus::GdiplusStartup(&g_gdiplus_token, &si, nullptr) != Gdiplus::Ok) {
             return false;
         }
+        CreateSharedGdiplusObjects();
     }
     ++g_gdiplus_refs;
     return true;
@@ -39,6 +103,7 @@ bool AcquireGdiplus() {
 
 void ReleaseGdiplus() {
     if (g_gdiplus_refs > 0 && --g_gdiplus_refs == 0) {
+        DestroySharedGdiplusObjects();
         Gdiplus::GdiplusShutdown(g_gdiplus_token);
         g_gdiplus_token = 0;
     }
@@ -89,18 +154,30 @@ struct D2dCanvas::Impl {
     HDC paint_dc = nullptr;
     Gdiplus::Bitmap* gp_bmp = nullptr;
     Gdiplus::Graphics* gfx = nullptr;
-    Gdiplus::Font* fonts[9]{};
+
+    // Reusable GDI+ primitives to eliminate hundreds of per-frame heap alloc/frees.
+    Gdiplus::SolidBrush* solid_br = nullptr;
+    Gdiplus::Pen* stroke_pen = nullptr;
+    Gdiplus::GraphicsPath* scratch_path = nullptr;
 
     ~Impl() {
         DiscardSurface();
-        for (auto*& f : fonts) {
-            delete f;
-            f = nullptr;
-        }
+        delete scratch_path;
+        scratch_path = nullptr;
+        delete stroke_pen;
+        stroke_pen = nullptr;
+        delete solid_br;
+        solid_br = nullptr;
         if (gdiplus_owned) {
             ReleaseGdiplus();
             gdiplus_owned = false;
         }
+    }
+
+    void InitPrimitives() {
+        if (!solid_br) solid_br = new Gdiplus::SolidBrush(Gdiplus::Color(255, 0, 0, 0));
+        if (!stroke_pen) stroke_pen = new Gdiplus::Pen(Gdiplus::Color(255, 0, 0, 0), 1.0f);
+        if (!scratch_path) scratch_path = new Gdiplus::GraphicsPath();
     }
 
     void DiscardSurface() {
@@ -166,8 +243,7 @@ struct D2dCanvas::Impl {
 };
 
 D2dCanvas::~D2dCanvas() {
-    delete impl_;
-    impl_ = nullptr;
+    ReleaseResources();
 }
 
 bool D2dCanvas::Initialize() {
@@ -176,29 +252,7 @@ bool D2dCanvas::Initialize() {
 
     impl_ = new Impl();
     impl_->gdiplus_owned = true;
-
-    auto make_font = [&](FontRole role, const wchar_t* family, float px_size, int style) {
-        Gdiplus::FontFamily ff(family);
-        if (ff.GetLastStatus() != Gdiplus::Ok) {
-            Gdiplus::FontFamily fallback(role == FontRole::Mono ? L"Consolas" : L"Segoe UI");
-            impl_->fonts[static_cast<size_t>(role)] =
-                new Gdiplus::Font(&fallback, px_size, style, Gdiplus::UnitPixel);
-        } else {
-            impl_->fonts[static_cast<size_t>(role)] =
-                new Gdiplus::Font(&ff, px_size, style, Gdiplus::UnitPixel);
-        }
-    };
-
-    const wchar_t* ui_font = L"Segoe UI";
-    make_font(FontRole::Brand,      ui_font, 19.0f, Gdiplus::FontStyleBold);
-    make_font(FontRole::PageTitle,  ui_font, 20.5f, Gdiplus::FontStyleBold);
-    make_font(FontRole::Section,    ui_font, 11.0f, Gdiplus::FontStyleBold);
-    make_font(FontRole::Body,       ui_font, 13.0f, Gdiplus::FontStyleRegular);
-    make_font(FontRole::BodyBold,   ui_font, 13.0f, Gdiplus::FontStyleBold);
-    make_font(FontRole::Small,      ui_font, 11.5f, Gdiplus::FontStyleRegular);
-    make_font(FontRole::SmallBold,  ui_font, 11.5f, Gdiplus::FontStyleBold);
-    make_font(FontRole::GaugeValue, ui_font, 20.0f, Gdiplus::FontStyleBold);
-    make_font(FontRole::Mono,       L"Cascadia Mono", 11.5f, Gdiplus::FontStyleRegular);
+    impl_->InitPrimitives();
     return true;
 }
 
@@ -214,8 +268,16 @@ void D2dCanvas::DiscardTarget() {
     if (impl_) impl_->DiscardSurface();
 }
 
+void D2dCanvas::ReleaseResources() {
+    delete impl_;
+    impl_ = nullptr;
+    hits_.clear();
+    hits_.shrink_to_fit();
+}
+
 bool D2dCanvas::BeginFrame(HWND hwnd, HDC paint_dc, float dpi, bool alpha_backdrop) {
-    if (!impl_ || !paint_dc) return false;
+    if (!paint_dc) return false;
+    if (!impl_ && !Initialize()) return false;
     RECT rc{};
     GetClientRect(hwnd, &rc);
     int w = rc.right - rc.left;
@@ -225,7 +287,8 @@ bool D2dCanvas::BeginFrame(HWND hwnd, HDC paint_dc, float dpi, bool alpha_backdr
     hits_.clear();
     impl_->paint_dc = paint_dc;
     impl_->gfx->ResetTransform();
-    float scale = dpi / 96.0f;
+    float safe_dpi = (dpi > 0.0f) ? dpi : 96.0f;
+    float scale = safe_dpi / 96.0f;
     impl_->gfx->ScaleTransform(scale, scale);
     impl_->gfx->SetTextRenderingHint(
         alpha_backdrop ? Gdiplus::TextRenderingHintAntiAliasGridFit
@@ -240,13 +303,15 @@ void D2dCanvas::EndFrame() {
 }
 
 bool D2dCanvas::BeginFrameOffscreen(int width_px, int height_px, float dpi) {
-    if (!impl_ || width_px <= 0 || height_px <= 0) return false;
+    if (width_px <= 0 || height_px <= 0) return false;
+    if (!impl_ && !Initialize()) return false;
     if (!impl_->EnsureSurface(width_px, height_px)) return false;
 
     hits_.clear();
     impl_->paint_dc = nullptr;
     impl_->gfx->ResetTransform();
-    float scale = dpi / 96.0f;
+    float safe_dpi = (dpi > 0.0f) ? dpi : 96.0f;
+    float scale = safe_dpi / 96.0f;
     impl_->gfx->ScaleTransform(scale, scale);
     impl_->gfx->SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
     return true;
@@ -291,36 +356,44 @@ const HitTarget* D2dCanvas::FindHit(int id) const {
 }
 
 void D2dCanvas::Clear(UiColor col) {
+    if (!impl_ || !impl_->gfx) return;
     impl_->gfx->Clear(ToGpColor(col));
 }
 
 void D2dCanvas::FillRect(const UiRect& r, UiColor col) {
-    Gdiplus::SolidBrush br(ToGpColor(col));
-    impl_->gfx->FillRectangle(&br, r.left, r.top, r.right - r.left, r.bottom - r.top);
+    if (!impl_ || !impl_->gfx || !impl_->solid_br) return;
+    impl_->solid_br->SetColor(ToGpColor(col));
+    impl_->gfx->FillRectangle(impl_->solid_br, r.left, r.top, r.right - r.left, r.bottom - r.top);
 }
 
 void D2dCanvas::FillRoundRect(const UiRect& r, float radius, UiColor col) {
-    Gdiplus::GraphicsPath path;
-    AddRoundRectPath(path, r, radius);
-    Gdiplus::SolidBrush br(ToGpColor(col));
-    impl_->gfx->FillPath(&br, &path);
+    if (!impl_ || !impl_->gfx || !impl_->solid_br || !impl_->scratch_path) return;
+    impl_->scratch_path->Reset();
+    AddRoundRectPath(*impl_->scratch_path, r, radius);
+    impl_->solid_br->SetColor(ToGpColor(col));
+    impl_->gfx->FillPath(impl_->solid_br, impl_->scratch_path);
 }
 
 void D2dCanvas::StrokeRoundRect(const UiRect& r, float radius, UiColor col, float width) {
-    Gdiplus::GraphicsPath path;
-    AddRoundRectPath(path, r, radius);
-    Gdiplus::Pen pen(ToGpColor(col), width);
-    impl_->gfx->DrawPath(&pen, &path);
+    if (!impl_ || !impl_->gfx || !impl_->stroke_pen || !impl_->scratch_path) return;
+    impl_->scratch_path->Reset();
+    AddRoundRectPath(*impl_->scratch_path, r, radius);
+    impl_->stroke_pen->SetColor(ToGpColor(col));
+    impl_->stroke_pen->SetWidth(width);
+    impl_->gfx->DrawPath(impl_->stroke_pen, impl_->scratch_path);
 }
 
 void D2dCanvas::DrawLine(float x1, float y1, float x2, float y2, UiColor col, float width) {
-    Gdiplus::Pen pen(ToGpColor(col), width);
-    impl_->gfx->DrawLine(&pen, x1, y1, x2, y2);
+    if (!impl_ || !impl_->gfx || !impl_->stroke_pen) return;
+    impl_->stroke_pen->SetColor(ToGpColor(col));
+    impl_->stroke_pen->SetWidth(width);
+    impl_->gfx->DrawLine(impl_->stroke_pen, x1, y1, x2, y2);
 }
 
 void D2dCanvas::FillCircle(float cx, float cy, float radius, UiColor col) {
-    Gdiplus::SolidBrush br(ToGpColor(col));
-    impl_->gfx->FillEllipse(&br, cx - radius, cy - radius, radius * 2.0f, radius * 2.0f);
+    if (!impl_ || !impl_->gfx || !impl_->solid_br) return;
+    impl_->solid_br->SetColor(ToGpColor(col));
+    impl_->gfx->FillEllipse(impl_->solid_br, cx - radius, cy - radius, radius * 2.0f, radius * 2.0f);
 }
 
 void D2dCanvas::DrawTextStr(
@@ -330,24 +403,14 @@ void D2dCanvas::DrawTextStr(
     UiColor col,
     TextAlign align,
     VAlign valign) {
-    Gdiplus::Font* font = impl_->fonts[static_cast<size_t>(role)];
-    if (!font || text.empty()) return;
+    if (!impl_ || !impl_->gfx || !impl_->solid_br || text.empty()) return;
+    Gdiplus::Font* font = g_shared_fonts[static_cast<size_t>(role)];
+    Gdiplus::StringFormat* fmt = g_shared_formats[static_cast<size_t>(align)][static_cast<size_t>(valign)];
+    if (!font || !fmt) return;
 
-    Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
-    fmt.SetFormatFlags(fmt.GetFormatFlags() | Gdiplus::StringFormatFlagsNoWrap | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
-    fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-
-    if (align == TextAlign::Center) fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
-    else if (align == TextAlign::Trailing) fmt.SetAlignment(Gdiplus::StringAlignmentFar);
-    else fmt.SetAlignment(Gdiplus::StringAlignmentNear);
-
-    if (valign == VAlign::Top) fmt.SetLineAlignment(Gdiplus::StringAlignmentNear);
-    else if (valign == VAlign::Bottom) fmt.SetLineAlignment(Gdiplus::StringAlignmentFar);
-    else fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-
-    Gdiplus::SolidBrush br(ToGpColor(col));
+    impl_->solid_br->SetColor(ToGpColor(col));
     Gdiplus::RectF layout(r.left, r.top, std::max(0.0f, r.right - r.left), std::max(0.0f, r.bottom - r.top));
-    impl_->gfx->DrawString(text.c_str(), static_cast<INT>(text.size()), font, layout, &fmt, &br);
+    impl_->gfx->DrawString(text.c_str(), static_cast<INT>(text.size()), font, layout, fmt, impl_->solid_br);
 }
 
 void D2dCanvas::DrawOmenDiamond(float cx, float cy, float half_size) {
@@ -455,6 +518,20 @@ void D2dCanvas::DrawNavItem(
         impl_->gfx->DrawEllipse(&pen, cx - 6.8f, cy - 6.8f, 13.6f, 13.6f);
         FillCircle(cx, cy - 3.0f, 1.2f, ic);
         DrawLine(cx, cy - 0.5f, cx, cy + 4.2f, ic, 1.8f);
+    } else if (icon_kind == 8) {
+        // Sparkle / sweep icon for Optimizer
+        Gdiplus::PointF star[8] = {
+            {cx, cy - 7.5f},
+            {cx + 2.0f, cy - 2.0f},
+            {cx + 7.5f, cy},
+            {cx + 2.0f, cy + 2.0f},
+            {cx, cy + 7.5f},
+            {cx - 2.0f, cy + 2.0f},
+            {cx - 7.5f, cy},
+            {cx - 2.0f, cy - 2.0f},
+        };
+        Gdiplus::SolidBrush br(ToGpColor(ic));
+        impl_->gfx->FillPolygon(&br, star, 8);
     } else {
         Gdiplus::Pen pen(ToGpColor(ic), 1.7f);
         impl_->gfx->DrawEllipse(&pen, cx - 4.8f, cy - 4.8f, 9.6f, 9.6f);
@@ -793,7 +870,7 @@ void D2dCanvas::DrawKeyboardVisualizer(
 
     auto zone_color = [&](int z) -> RgbColor {
         if (!backlight_on) return {26, 30, 42};
-        if (zone_count == 1) return colors.zones[0];
+        if (zone_count <= 1) return colors.zones[0];
         return colors.zones[z];
     };
 
@@ -818,13 +895,14 @@ void D2dCanvas::DrawKeyboardVisualizer(
     float kh = (inner_h - gap * (kRows - 1)) / static_cast<float>(kRows);
 
     auto key_zone_for = [&](int row, int col) -> int {
-        if (zone_count == 1) return 0;
+        if (zone_count <= 1) return 0;
         if ((row == 1 && col == 2) || (row == 2 && col >= 1 && col <= 3)) return 3;
         if (col <= 5) return 2;
         if (col <= 12) return 1;
         return 0;
     };
 
+    const UiColor base_key_bg = palette::Hex(0x131620);
     for (int row = 0; row < kRows; ++row) {
         for (int col = 0; col < kCols; ++col) {
             int span = 1;
@@ -838,18 +916,32 @@ void D2dCanvas::DrawKeyboardVisualizer(
             float x1 = x0 + span * kw + (span - 1) * gap;
             float y1 = y0 + kh;
 
-            bool is_wasd = (zone_count != 1 && z == 3);
+            bool is_wasd = (zone_count > 1 && z == 3);
             bool is_hov = (hovered_id == zone_id_base + z);
 
             UiRect kr = MakeRect(x0, y0, x1, y1);
-            FillRoundRect(kr, 3.5f, palette::Hex(0x131620));
+            UiColor fill_col = base_key_bg;
             if (backlight_on) {
-                FillRoundRect(kr, 3.5f, palette::FromRgb(c, is_wasd ? 0.36f : 0.22f));
+                float a = is_wasd ? 0.36f : 0.22f;
+                float inv = 1.0f - a;
+                fill_col = {
+                    (c.r / 255.0f) * a + base_key_bg.r * inv,
+                    (c.g / 255.0f) * a + base_key_bg.g * inv,
+                    (c.b / 255.0f) * a + base_key_bg.b * inv,
+                    1.0f,
+                };
             }
-            StrokeRoundRect(kr, 3.5f,
-                            backlight_on ? palette::FromRgb(c, is_hov ? 1.0f : 0.85f)
-                                         : palette::Hex(0x282E3F),
-                            is_hov ? 1.5f : 1.0f);
+            UiColor border_col = backlight_on ? palette::FromRgb(c, is_hov ? 1.0f : 0.85f)
+                                              : palette::Hex(0x282E3F);
+            if (impl_ && impl_->gfx && impl_->scratch_path && impl_->solid_br && impl_->stroke_pen) {
+                impl_->scratch_path->Reset();
+                AddRoundRectPath(*impl_->scratch_path, kr, 3.5f);
+                impl_->solid_br->SetColor(ToGpColor(fill_col));
+                impl_->gfx->FillPath(impl_->solid_br, impl_->scratch_path);
+                impl_->stroke_pen->SetColor(ToGpColor(border_col));
+                impl_->stroke_pen->SetWidth(is_hov ? 1.5f : 1.0f);
+                impl_->gfx->DrawPath(impl_->stroke_pen, impl_->scratch_path);
+            }
 
             if (is_wasd) {
                 const wchar_t* ch = (row == 1) ? L"W" : (col == 1 ? L"A" : (col == 2 ? L"S" : L"D"));
@@ -860,18 +952,21 @@ void D2dCanvas::DrawKeyboardVisualizer(
         }
     }
 
-    if (zone_count == 1) {
+    if (zone_count <= 1) {
         AddHit(zone_id_base, r, clickable, false);
     } else {
         UiRect r_left   = MakeRect(ox, oy, ox + 6 * (kw + gap) - gap, oy + inner_h);
-        UiRect r_wasd   = MakeRect(ox + 1 * (kw + gap), oy + 1 * (kh + gap),
+        UiRect r_w      = MakeRect(ox + 2 * (kw + gap), oy + 1 * (kh + gap),
+                                   ox + 3 * (kw + gap) - gap, oy + 2 * (kh + gap) - gap);
+        UiRect r_asd    = MakeRect(ox + 1 * (kw + gap), oy + 2 * (kh + gap),
                                    ox + 4 * (kw + gap) - gap, oy + 3 * (kh + gap) - gap);
         UiRect r_center = MakeRect(ox + 6 * (kw + gap), oy, ox + 13 * (kw + gap) - gap, oy + inner_h);
         UiRect r_right  = MakeRect(ox + 13 * (kw + gap), oy, ox + inner_w, oy + inner_h);
         AddHit(zone_id_base + 2, r_left, clickable, false);
         AddHit(zone_id_base + 1, r_center, clickable, false);
         AddHit(zone_id_base + 0, r_right, clickable, false);
-        AddHit(zone_id_base + 3, r_wasd, clickable, false);
+        AddHit(zone_id_base + 3, r_w, clickable, false);
+        AddHit(zone_id_base + 3, r_asd, clickable, false);
     }
 }
 
@@ -894,7 +989,10 @@ HICON CreateBadOmenTrayIcon() {
     HBITMAP color_bmp = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS,
                                          reinterpret_cast<void**>(&px), nullptr, 0);
     ReleaseDC(nullptr, hdc);
-    if (!color_bmp || !px) return LoadIconW(nullptr, IDI_APPLICATION);
+    if (!color_bmp || !px) {
+        if (color_bmp) DeleteObject(color_bmp);
+        return nullptr;
+    }
 
     const float c = (kSz - 1) * 0.5f;
     const float outer = 14.2f;
@@ -926,6 +1024,10 @@ HICON CreateBadOmenTrayIcon() {
     }
 
     HBITMAP mask_bmp = CreateBitmap(kSz, kSz, 1, 1, nullptr);
+    if (!mask_bmp) {
+        DeleteObject(color_bmp);
+        return nullptr;
+    }
     ICONINFO ii{};
     ii.fIcon = TRUE;
     ii.hbmColor = color_bmp;
@@ -934,12 +1036,16 @@ HICON CreateBadOmenTrayIcon() {
 
     DeleteObject(color_bmp);
     DeleteObject(mask_bmp);
-    return icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
+    return icon;
 }
 
 bool ApplyWindowTranslucency(HWND hwnd, bool enable, BYTE fallback_alpha) {
     if (!hwnd) return false;
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    auto refresh_frame = [&]() {
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    };
 
     if (!enable) {
         DWORD none = 1;  // DWMSBT_NONE
@@ -949,6 +1055,7 @@ bool ApplyWindowTranslucency(HWND hwnd, bool enable, BYTE fallback_alpha) {
         if (ex & WS_EX_LAYERED) {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
         }
+        refresh_frame();
         return false;
     }
 
@@ -962,12 +1069,14 @@ bool ApplyWindowTranslucency(HWND hwnd, bool enable, BYTE fallback_alpha) {
     if (SUCCEEDED(hr)) {
         MARGINS m{-1, -1, -1, -1};
         if (SUCCEEDED(DwmExtendFrameIntoClientArea(hwnd, &m))) {
+            refresh_frame();
             return true;
         }
     }
 
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
     SetLayeredWindowAttributes(hwnd, 0, fallback_alpha, LWA_ALPHA);
+    refresh_frame();
     return false;
 }
 

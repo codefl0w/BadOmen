@@ -22,8 +22,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build via build.bat (/W4 /O2 /std:c++20)
+      - name: Build via build.bat (/W4 /WX /MT /O2 /std:c++20)
         shell: cmd
+        env:
+          BADOMEN_WX: "1"
         run: build.bat
 
       - name: Run protocol & unit tests (build.bat)
@@ -43,12 +45,19 @@ jobs:
             throw "badomen-gui.exe was not produced"
           }
 
-      - name: Verify CMake Release build
+      - name: Verify CMake Release build (/W4 /WX /MT)
         shell: pwsh
         run: |
-          cmake -B build-cmake -A x64
+          cmake -B build-cmake -A x64 -DBADOMEN_WARNINGS_AS_ERRORS=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-cmake --config Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\build-cmake\Release\badomen_tests.exe
+          ctest --test-dir build-cmake -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build-cmake\Release\badomen.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build-cmake\Release\badomen.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path .\build-cmake\Release\badomen-gui.exe)) {
+            throw "CMake Release badomen-gui.exe was not produced"
+          }

@@ -7,11 +7,14 @@
 #include "fan_curve.h"
 #include "nvapi_ctrl.h"
 #include "omen_hw.h"
+#include "optimizer.h"
 #include "power_governor.h"
 #include "rgb_anim.h"
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace badomen {
 
@@ -34,8 +37,9 @@ struct AppConfig {
     bool start_minimized = false;
     bool translucent_ui = true;
 
-    // Custom fan curve
+    // Custom fan curve (4 named editable profiles + active curve mirror)
     bool fan_curve_enabled = false;
+    FanCurveProfileBank fan_curve_bank = GetDefaultFanCurveBank();
     FanCurvePoints fan_curve_points = GetFanCurvePreset(FanCurvePreset::Balanced);
 
     // Battery / AC & Game automation
@@ -55,22 +59,40 @@ struct AppConfig {
     // Driverless NVAPI GPU tuning & Eco 60 FPS cap
     GpuTuningConfig gpu_tuning{};
 
+    // Native System Optimizer category selection bitmask
+    uint32_t optimizer_clean_mask = kDefaultCleanMask;
+
     // CleanCreek reverse-fan crash-recovery dirty flag
     bool clean_creek_dirty = false;
 };
 
-// Returns %APPDATA%\BadOmen\config.ini (creates directory if needed).
+// Returns %APPDATA%\BadOmen\config.ini (creates directory if needed; cached).
 std::wstring GetConfigFilePath();
 
-// Loads/saves user settings from/to INI file.
+// Loads/saves user settings from/to INI file atomically (mutex-serialized).
 bool LoadAppConfig(AppConfig& out);
 bool SaveAppConfig(const AppConfig& cfg);
+bool LoadAppConfigFromPath(const std::wstring& path, AppConfig& out);
+bool SaveAppConfigToPath(const std::wstring& path, const AppConfig& cfg);
+
+// Thread-safe runtime state persistence (serialized with config mutex, never clobbered by SaveAppConfig).
+bool SaveEcoFpsState(bool active, uint32_t saved_pre_eco_fps);
+bool SaveBacklightState(bool enabled, uint8_t brightness);
 
 // Updates/reads only the CleanCreek crash-recovery flag in config.ini.
 bool SetCleanCreekDirtyFlag(bool dirty);
 bool GetCleanCreekDirtyFlag();
 
-// Checks/enables/disables elevated logon autostart via Windows Task Scheduler (zero UAC at boot).
+// Thread-safe atomic INI helpers for auxiliary sections (e.g. [OfficialHubBackup]).
+std::wstring ReadConfigValue(const wchar_t* section, const wchar_t* key, const wchar_t* default_val = L"");
+int ReadConfigInt(const wchar_t* section, const wchar_t* key, int default_val = 0);
+bool WriteConfigValue(const wchar_t* section, const wchar_t* key, const wchar_t* value);
+bool WriteConfigBatch(
+    const wchar_t* section,
+    const std::vector<std::pair<std::wstring, std::wstring>>& updates,
+    const std::vector<std::wstring>& removals = {});
+
+// Checks/enables/disables elevated logon autostart via native Windows Task Scheduler 2.0 COM (zero UAC at boot).
 bool IsAutoStartTaskInstalled();
 bool SetAutoStartTask(bool enable, const std::wstring& exe_path, std::wstring& err);
 

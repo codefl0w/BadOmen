@@ -44,6 +44,10 @@ void AdaptivePowerGovernor::Reset(
     last_written_pl1_ = applied_pl1_watts;
     last_written_gpu_ = applied_gpu_power;
     has_written_gpu_ = true;
+    user_base_gp_ = applied_gpu_power;
+    has_user_base_gp_ = true;
+    ir_clipped_gp_ = {};
+    has_ir_clipped_gp_ = false;
     last_written_pl4_ = 0;
     has_written_pl4_ = false;
     has_ewma_gpu_ = false;
@@ -55,6 +59,7 @@ void AdaptivePowerGovernor::Reset(
     pch_overheating_ = false;
     vrm_overheating_ = false;
     consec_throttle_ticks_ = 0;
+    cpu_throttle_active_ = false;
     tick_count_ = 0;
     last_clip_reason_ = PowerClipReason::None;
 }
@@ -65,11 +70,15 @@ void AdaptivePowerGovernor::NotifyManualPowerLimits(uint16_t pl1_watts, uint16_t
     current_pl2_watts_ = pl2_watts;
     last_written_pl1_ = pl1_watts;
     consec_throttle_ticks_ = 0;
+    cpu_throttle_active_ = false;
 }
 
 void AdaptivePowerGovernor::NotifyExternalGpuPower(const GpuPowerState& gp) {
+    user_base_gp_ = gp;
+    has_user_base_gp_ = true;
     last_written_gpu_ = gp;
     has_written_gpu_ = true;
+    has_ir_clipped_gp_ = false;
 }
 
 AdaptivePowerActions AdaptivePowerGovernor::Step(
@@ -100,9 +109,14 @@ AdaptivePowerActions AdaptivePowerGovernor::Step(
          in.profile == ThermalProfile::Unleashed);
     if (!cfg.enabled || !in.on_ac_power || !active_profile) {
         ir_handled_ = false;
+        has_ir_clipped_gp_ = false;
+        last_ir_temp_c_ = -1;
+        has_ewma_gpu_ = false;
+        ewma_gpu_w_ = 0.0;
         pch_overheating_ = false;
         vrm_overheating_ = false;
         consec_throttle_ticks_ = 0;
+        cpu_throttle_active_ = false;
         last_clip_reason_ = PowerClipReason::None;
         act.active_pl1_watts = current_pl1_watts_;
         return act;
@@ -130,6 +144,7 @@ AdaptivePowerActions AdaptivePowerGovernor::Step(
     }
 
     // 1. Update EWMA GPU power (alpha = 0.10, matching HP SwFanControl.CalculateEWMA).
+    // Clear stale gaming wattage immediately when Hybrid/Optimus dGPU enters Runtime D3 sleep.
     if (in.gpu_power_watts >= 0.0 && in.gpu_power_watts <= 400.0) {
         if (!has_ewma_gpu_) {
             ewma_gpu_w_ = in.gpu_power_watts;
@@ -138,10 +153,14 @@ AdaptivePowerActions AdaptivePowerGovernor::Step(
             constexpr double kAlphaGpuPwr = 0.10;
             ewma_gpu_w_ = kAlphaGpuPwr * in.gpu_power_watts + (1.0 - kAlphaGpuPwr) * ewma_gpu_w_;
         }
+    } else if (in.gpu_power_watts < 0.0) {
+        has_ewma_gpu_ = false;
+        ewma_gpu_w_ = 0.0;
     }
 
     ++tick_count_;
-    GpuPowerState desired_gp = has_written_gpu_ ? last_written_gpu_ : base_gp;
+    const GpuPowerState nominal_gp = has_user_base_gp_ ? user_base_gp_ : base_gp;
+    GpuPowerState desired_gp = (ir_handled_ && has_ir_clipped_gp_) ? ir_clipped_gp_ : nominal_gp;
     bool gpu_share_clipped = false;
 
     // 2. Compute dynamic PL1 upper bound (Low-Wattage PSU, GPU power sharing, PCH overheat).
@@ -213,10 +232,14 @@ AdaptivePowerActions AdaptivePowerGovernor::Step(
             target_pl1 -= 5;
             if (!in.low_wattage_adapter) {
                 if (in.profile == ThermalProfile::Balanced) {
-                    desired_gp = {false, false, 1, 78};  // GpsMinTemperature = 78 C
+                    ir_clipped_gp_ = {false, false, 1, 78};  // GpsMinTemperature = 78 C
+                    has_ir_clipped_gp_ = true;
+                    desired_gp = ir_clipped_gp_;
                 } else if (!in.max_fan_on) {
                     // Matches HP PpabOffWhenIrOverheat on Performance / Unleashed.
-                    desired_gp = {base_gp.ctgp, false, 1, 87};
+                    ir_clipped_gp_ = {nominal_gp.ctgp, false, 1, 87};
+                    has_ir_clipped_gp_ = true;
+                    desired_gp = ir_clipped_gp_;
                 }
             }
         } else if (in.ir_temp_c >= ir_pl1_thresh && ir_delta > 0) {
@@ -225,8 +248,9 @@ AdaptivePowerActions AdaptivePowerGovernor::Step(
             target_pl1 -= steps * 5;
         } else if (ir_handled_ && in.ir_temp_c <= ir_release) {
             ir_handled_ = false;
+            has_ir_clipped_gp_ = false;
             if (!in.low_wattage_adapter) {
-                desired_gp = base_gp;
+                desired_gp = nominal_gp;
             }
         } else if (ir_handled_ && in.ir_temp_c > ir_release && ir_delta <= 0) {
             target_pl1 += 1;
@@ -254,13 +278,13 @@ AdaptivePowerActions AdaptivePowerGovernor::Step(
         ++consec_throttle_ticks_;
     } else {
         consec_throttle_ticks_ = 0;
+        cpu_throttle_active_ = false;
     }
 
-    bool cpu_thr_clipped = false;
     if (!batt_clip && consec_throttle_ticks_ >= 3) {
         target_pl1 -= 1;
         consec_throttle_ticks_ = 0;
-        cpu_thr_clipped = true;
+        cpu_throttle_active_ = true;
     } else if (!ir_handled_ && !batt_clip && !batt_hold && !is_throttling && (tick_count_ % 15 == 0)) {
         if (target_pl1 < static_cast<int>(upper_bound)) {
             int inc = (in.cpu_temp_c > 0 && in.cpu_temp_c < 85) ? 5 : 1;
@@ -273,13 +297,14 @@ AdaptivePowerActions AdaptivePowerGovernor::Step(
     current_pl1_watts_ = static_cast<uint16_t>(target_pl1);
 
     // 7. Intel VRM Overheat PL4 Protection (matches HP ProcessPL4).
-    if (in.is_intel && in.default_pl4_watts > 0 && in.vrm_temp_c >= 15 && in.vrm_temp_c <= 130) {
+    // Only engage when default_pl4_watts > 110 W so a cap actually reduces PL4.
+    if (in.is_intel && in.default_pl4_watts > 110 && in.vrm_temp_c >= 15 && in.vrm_temp_c <= 130) {
         if (!vrm_overheating_ && in.vrm_temp_c > 95) {
             vrm_overheating_ = true;
         } else if (vrm_overheating_ && in.vrm_temp_c <= 88) {
             vrm_overheating_ = false;
         }
-        uint16_t desired_pl4 = (vrm_overheating_ && in.default_pl4_watts > 110)
+        uint16_t desired_pl4 = vrm_overheating_
                                    ? 110u
                                    : static_cast<uint16_t>(in.default_pl4_watts);
         if ((vrm_overheating_ && (!has_written_pl4_ || desired_pl4 != last_written_pl4_)) ||
@@ -295,7 +320,11 @@ AdaptivePowerActions AdaptivePowerGovernor::Step(
     if (current_pl1_watts_ != last_written_pl1_) {
         act.write_pl1 = true;
         act.pl1_watts = current_pl1_watts_;
-        act.pl2_watts = std::max<uint16_t>(current_pl1_watts_, current_pl2_watts_);
+        uint16_t eff_pl2 = current_pl2_watts_;
+        if (in.low_wattage_adapter || !in.manual_pl_override) {
+            eff_pl2 = std::min<uint16_t>(eff_pl2, base.pl2_watts);
+        }
+        act.pl2_watts = std::max<uint16_t>(current_pl1_watts_, eff_pl2);
         last_written_pl1_ = current_pl1_watts_;
     }
 
@@ -322,7 +351,7 @@ AdaptivePowerActions AdaptivePowerGovernor::Step(
         reason = PowerClipReason::PchThermal;
     } else if (vrm_overheating_) {
         reason = PowerClipReason::VrmThermal;
-    } else if (cpu_thr_clipped) {
+    } else if (cpu_throttle_active_) {
         reason = PowerClipReason::CpuThermal;
     } else if (gpu_share_clipped) {
         reason = PowerClipReason::GpuPowerShare;

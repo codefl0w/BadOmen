@@ -3,8 +3,8 @@
 101 ICON "badomen.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,2,0,0
- PRODUCTVERSION 0,2,0,0
+ FILEVERSION 0,3,0,0
+ PRODUCTVERSION 0,3,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -16,13 +16,18 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "fl0w (https://codefl0w.xyz)\0"
+#ifdef BADOMEN_CLI
+            VALUE "FileDescription", "BadOmen CLI - Lightweight HP OMEN & Victus Hardware Control Tool\0"
+            VALUE "OriginalFilename", "badomen.exe\0"
+#else
             VALUE "FileDescription", "BadOmen - Lightweight HP OMEN & Victus Control Hub\0"
-            VALUE "FileVersion", "0.2.0.0\0"
+            VALUE "OriginalFilename", "badomen-gui.exe\0"
+#endif
+            VALUE "FileVersion", "0.3.0.0\0"
             VALUE "InternalName", "BadOmen\0"
             VALUE "LegalCopyright", "Copyright (c) fl0w\0"
-            VALUE "OriginalFilename", "badomen-gui.exe\0"
             VALUE "ProductName", "BadOmen\0"
-            VALUE "ProductVersion", "v0.2.0\0"
+            VALUE "ProductVersion", "v0.3.0\0"
         END
     END
     BLOCK "VarFileInfo"

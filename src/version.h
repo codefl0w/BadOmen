@@ -1,13 +1,14 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 namespace badomen {
 
 // App version and build ID metadata.
 inline constexpr const wchar_t* kAppName = L"BadOmen";
-inline constexpr const wchar_t* kAppVersion = L"v0.2.0";
+inline constexpr const wchar_t* kAppVersion = L"v0.3.0";
 inline constexpr const wchar_t* kBuildIdPrefix = L"1108"; // Let all see, a symbol to me, one that keeps me here, but for how much longer?
 inline constexpr const wchar_t* kAuthorName = L"fl0w";
 inline constexpr const wchar_t* kAuthorWebsite = L"https://codefl0w.xyz";
@@ -25,7 +26,13 @@ inline constexpr const wchar_t* kEasterEggMessage =
 
 // Parses C++ __DATE__ ("Mmm DD YYYY", e.g. "Dec 29 2026") into "1108YYMMDD" ("1108261229").
 inline std::wstring BuildIdFromDate(const char* date_str) {
-    if (!date_str || date_str[0] == '\0') return std::wstring(kBuildIdPrefix) + L"000000";
+    if (!date_str || std::strlen(date_str) < 11) return std::wstring(kBuildIdPrefix) + L"000000";
+
+    auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
+    if ((date_str[4] != ' ' && !is_digit(date_str[4])) || !is_digit(date_str[5]) ||
+        !is_digit(date_str[9]) || !is_digit(date_str[10])) {
+        return std::wstring(kBuildIdPrefix) + L"000000";
+    }
 
     const char* months[12] = {
         "Jan", "Feb", "Mar", "Apr", "May", "Jun",

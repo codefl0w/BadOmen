@@ -151,8 +151,20 @@ public:
     void Unload();
 
 private:
+    struct AutoUnloadGuard {
+        explicit AutoUnloadGuard(NvApiController* s) : self(s) {}
+        ~AutoUnloadGuard() {
+            if (self) self->UnloadIfLoaded();
+        }
+        AutoUnloadGuard(const AutoUnloadGuard&) = delete;
+        AutoUnloadGuard& operator=(const AutoUnloadGuard&) = delete;
+        NvApiController* self = nullptr;
+    };
+
     bool EnsureInit(std::wstring& err);
     bool GetPrimaryGpuHandle(void*& out_gpu, std::wstring& err);
+    bool GetClockOffsetsWithHandle(void* gpu, NvGpuClockInfo& out_info, std::wstring& err);
+    void UnloadIfLoaded();
 
     void* dll_ = nullptr;
     void* query_interface_ = nullptr;

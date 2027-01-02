@@ -123,7 +123,7 @@ uint64_t GetWmiUInt64Prop(IWbemClassObject* obj, const wchar_t* name) {
     uint64_t val = 0;
     if (SUCCEEDED(obj->Get(name, 0, &vt, nullptr, nullptr))) {
         switch (vt.vt) {
-            case VT_I4:   if (vt.lVal > 0) val = static_cast<uint64_t>(vt.lVal); break;
+            case VT_I4:   val = static_cast<uint64_t>(static_cast<uint32_t>(vt.lVal)); break;
             case VT_UI4:  val = static_cast<uint64_t>(vt.ulVal); break;
             case VT_I2:   if (vt.iVal > 0) val = static_cast<uint64_t>(vt.iVal); break;
             case VT_UI2:  val = static_cast<uint64_t>(vt.uiVal); break;
@@ -347,13 +347,12 @@ bool QuerySystemInfo(SystemInfo& out, std::wstring& err) {
         return false;
     }
 
+    BSTR lang = SysAllocString(L"WQL");
     auto query_rows = [&](const wchar_t* wql, auto fn) {
         IEnumWbemClassObject* enumerator = nullptr;
-        BSTR lang = SysAllocString(L"WQL");
         BSTR q = SysAllocString(wql);
         HRESULT qhr = svc->ExecQuery(
             lang, q, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &enumerator);
-        SysFreeString(lang);
         SysFreeString(q);
         if (SUCCEEDED(qhr) && enumerator) {
             IWbemClassObject* obj = nullptr;
@@ -495,6 +494,7 @@ bool QuerySystemInfo(SystemInfo& out, std::wstring& err) {
                           up.find(L"45L") != std::wstring::npos);
     }
 
+    SysFreeString(lang);
     SafeRelease(svc);
     SafeRelease(loc);
     return true;
@@ -552,6 +552,20 @@ void HpWmiBios::StopEventWatch() {
 void HpWmiBios::Disconnect() {
     StopEventWatch();
     for (auto*& p : in_params_def_) SafeRelease(p);
+    for (auto*& bm : bstr_methods_) {
+        if (bm) {
+            SysFreeString(bm);
+            bm = nullptr;
+        }
+    }
+    if (bstr_path_) {
+        SysFreeString(bstr_path_);
+        bstr_path_ = nullptr;
+    }
+    if (secu_sa_) {
+        SafeArrayDestroy(static_cast<SAFEARRAY*>(secu_sa_));
+        secu_sa_ = nullptr;
+    }
     SafeRelease(cls_datain_);
     SafeRelease(cls_bintm_);
     SafeRelease(services_);
@@ -587,7 +601,7 @@ HRESULT HpWmiBios::Connect(std::wstring& err) {
 
     IEnumWbemClassObject* enumerator = nullptr;
     BSTR lang = SysAllocString(L"WQL");
-    BSTR query = SysAllocString(L"SELECT * FROM hpqBIntM");
+    BSTR query = SysAllocString(L"SELECT __RELPATH FROM hpqBIntM");
     hr = services_->ExecQuery(
         lang,
         query,
@@ -628,26 +642,67 @@ HRESULT HpWmiBios::Connect(std::wstring& err) {
         return E_FAIL;
     }
 
-    // Cache WMI class definitions and method parameter signatures once to avoid
-    // repeated GetObject/GetMethod COM RPC round-trips on every BIOS call.
-    BSTR bstr_bintm = SysAllocString(L"hpqBIntM");
-    BSTR bstr_datain = SysAllocString(L"hpqBDataIn");
-    services_->GetObject(bstr_bintm, 0, nullptr, &cls_bintm_, nullptr);
-    services_->GetObject(bstr_datain, 0, nullptr, &cls_datain_, nullptr);
-    SysFreeString(bstr_bintm);
-    SysFreeString(bstr_datain);
-    if (cls_bintm_) {
-        const wchar_t* names[5] = {
-            L"hpqBIOSInt0", L"hpqBIOSInt4", L"hpqBIOSInt128", L"hpqBIOSInt1024", L"hpqBIOSInt4096"
-        };
-        for (int i = 0; i < 5; ++i) {
-            BSTR bm = SysAllocString(names[i]);
-            cls_bintm_->GetMethod(bm, 0, &in_params_def_[i], nullptr);
-            SysFreeString(bm);
+    // Class definitions and per-bucket method parameter proxies are cached lazily
+    // in EnsureMethodReady() on first Execute(), avoiding unused COM proxies on
+    // event-only connections and unused payload buckets.
+    connected_ = true;
+    return S_OK;
+}
+
+HRESULT HpWmiBios::EnsureMethodReady(int bucket_idx) {
+    if (bucket_idx < 0 || bucket_idx >= 5 || !connected_ || !services_) {
+        return E_UNEXPECTED;
+    }
+
+    if (!cls_bintm_) {
+        BSTR bstr_bintm = SysAllocString(L"hpqBIntM");
+        if (!bstr_bintm) return E_OUTOFMEMORY;
+        HRESULT hr = services_->GetObject(bstr_bintm, 0, nullptr, &cls_bintm_, nullptr);
+        SysFreeString(bstr_bintm);
+        if (FAILED(hr) || !cls_bintm_) {
+            return FAILED(hr) ? hr : E_UNEXPECTED;
         }
     }
 
-    connected_ = true;
+    if (!cls_datain_) {
+        BSTR bstr_datain = SysAllocString(L"hpqBDataIn");
+        if (!bstr_datain) return E_OUTOFMEMORY;
+        HRESULT hr = services_->GetObject(bstr_datain, 0, nullptr, &cls_datain_, nullptr);
+        SysFreeString(bstr_datain);
+        if (FAILED(hr) || !cls_datain_) {
+            return FAILED(hr) ? hr : E_UNEXPECTED;
+        }
+    }
+
+    if (!bstr_path_) {
+        bstr_path_ = SysAllocString(instance_path_.c_str());
+        if (!bstr_path_) return E_OUTOFMEMORY;
+    }
+
+    if (!bstr_methods_[bucket_idx]) {
+        static const wchar_t* const kNames[5] = {
+            L"hpqBIOSInt0", L"hpqBIOSInt4", L"hpqBIOSInt128", L"hpqBIOSInt1024", L"hpqBIOSInt4096"
+        };
+        bstr_methods_[bucket_idx] = SysAllocString(kNames[bucket_idx]);
+        if (!bstr_methods_[bucket_idx]) return E_OUTOFMEMORY;
+    }
+
+    if (!in_params_def_[bucket_idx]) {
+        HRESULT hr = cls_bintm_->GetMethod(
+            bstr_methods_[bucket_idx], 0, &in_params_def_[bucket_idx], nullptr);
+        if (FAILED(hr) || !in_params_def_[bucket_idx]) {
+            return FAILED(hr) ? hr : E_UNEXPECTED;
+        }
+    }
+
+    if (!secu_sa_) {
+        static const uint8_t kSecu[4] = {0x53, 0x45, 0x43, 0x55};
+        VARIANT vt_secu;
+        HRESULT hr = MakeByteSafeArrayVariant(kSecu, 4, vt_secu);
+        if (FAILED(hr)) return hr;
+        secu_sa_ = vt_secu.parray;
+    }
+
     return S_OK;
 }
 
@@ -672,6 +727,19 @@ HRESULT HpWmiBios::StartEventWatch(std::wstring& err) {
     if (FAILED(hr)) {
         err = L"Failed to subscribe to hpqBEvnt: " + FormatHResult(hr);
         return hr;
+    }
+
+    // Best-effort proxy blanket on the notification enumerator proxy.
+    if (event_enum_) {
+        (void)CoSetProxyBlanket(
+            event_enum_,
+            RPC_C_AUTHN_WINNT,
+            RPC_C_AUTHZ_NONE,
+            nullptr,
+            RPC_C_AUTHN_LEVEL_CALL,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            nullptr,
+            EOAC_NONE);
     }
     return S_OK;
 }
@@ -704,6 +772,9 @@ bool HpWmiBios::PollEvent(BiosEvent& out_ev, LONG timeout_ms, HRESULT* out_hr) {
         return true;
     }
     SafeRelease(obj);
+    if ((FAILED(hr) || hr == WBEM_S_FALSE) && !out_hr && timeout_ms > 0) {
+        Sleep(static_cast<DWORD>(std::min<LONG>(timeout_ms, 500)));
+    }
     return false;
 }
 
@@ -720,23 +791,36 @@ WmiBiosResult HpWmiBios::Execute(
         return res;
     }
 
+    if (in_data.size() > 4096) {
+        res.hresult = E_INVALIDARG;
+        res.error_message = L"BIOS WMI input payload exceeds 4096-byte maximum.";
+        return res;
+    }
+
     const wchar_t* method_name = MethodNameForOutSize(out_size);
     const int bucket_idx = (out_size == 0) ? 0 : (out_size <= 4 ? 1 : (out_size <= 128 ? 2 : (out_size <= 1024 ? 3 : 4)));
     const uint32_t padded_in_size = RoundPayloadSize(in_data.size());
-    std::vector<uint8_t> padded_in(padded_in_size, 0);
-    if (!in_data.empty()) {
-        size_t copy_len = std::min(in_data.size(), padded_in.size());
-        std::memcpy(padded_in.data(), in_data.data(), copy_len);
+
+    uint8_t stack_buf[128]{};
+    std::vector<uint8_t> heap_buf;
+    uint8_t* padded_ptr = nullptr;
+    if (padded_in_size > 0) {
+        if (padded_in_size <= sizeof(stack_buf)) {
+            padded_ptr = stack_buf;
+        } else {
+            heap_buf.assign(padded_in_size, 0);
+            padded_ptr = heap_buf.data();
+        }
+        if (!in_data.empty()) {
+            std::memcpy(padded_ptr, in_data.data(), in_data.size());
+        }
     }
 
     IWbemClassObject* in_params = nullptr;
     IWbemClassObject* data_in = nullptr;
     IWbemClassObject* out_params = nullptr;
 
-    BSTR bstr_method = SysAllocString(method_name);
-    BSTR bstr_path = SysAllocString(instance_path_.c_str());
-
-    HRESULT hr = (in_params_def_[bucket_idx] && cls_datain_) ? S_OK : E_UNEXPECTED;
+    HRESULT hr = EnsureMethodReady(bucket_idx);
     if (SUCCEEDED(hr)) {
         hr = in_params_def_[bucket_idx]->SpawnInstance(0, &in_params);
     }
@@ -746,13 +830,12 @@ WmiBiosResult HpWmiBios::Execute(
 
     // Populate hpqBDataIn fields: Sign="SECU", Command, CommandType, Size, hpqBData.
     if (SUCCEEDED(hr)) {
-        static const uint8_t kSecu[4] = {0x53, 0x45, 0x43, 0x55};
         VARIANT vt_sign;
-        hr = MakeByteSafeArrayVariant(kSecu, 4, vt_sign);
-        if (SUCCEEDED(hr)) {
-            hr = data_in->Put(L"Sign", 0, &vt_sign, 0);
-            VariantClear(&vt_sign);
-        }
+        VariantInit(&vt_sign);
+        vt_sign.vt = VT_ARRAY | VT_UI1;
+        vt_sign.parray = static_cast<SAFEARRAY*>(secu_sa_);
+        // Put copies the [in] VARIANT; secu_sa_ remains owned by HpWmiBios until Disconnect().
+        hr = data_in->Put(L"Sign", 0, &vt_sign, 0);
     }
     if (SUCCEEDED(hr)) {
         VARIANT vt;
@@ -777,7 +860,7 @@ WmiBiosResult HpWmiBios::Execute(
     }
     if (SUCCEEDED(hr)) {
         VARIANT vt_buf;
-        hr = MakeByteSafeArrayVariant(padded_in.data(), padded_in.size(), vt_buf);
+        hr = MakeByteSafeArrayVariant(padded_ptr, padded_in_size, vt_buf);
         if (SUCCEEDED(hr)) {
             hr = data_in->Put(L"hpqBData", 0, &vt_buf, 0);
             VariantClear(&vt_buf);
@@ -796,8 +879,8 @@ WmiBiosResult HpWmiBios::Execute(
 
     if (SUCCEEDED(hr)) {
         hr = services_->ExecMethod(
-            bstr_path,
-            bstr_method,
+            bstr_path_,
+            bstr_methods_[bucket_idx],
             0,
             nullptr,
             in_params,
@@ -807,33 +890,41 @@ WmiBiosResult HpWmiBios::Execute(
 
     res.hresult = hr;
 
-    if (SUCCEEDED(hr) && out_params) {
-        VARIANT vt_out;
-        VariantInit(&vt_out);
-        hr = out_params->Get(L"OutData", 0, &vt_out, nullptr, nullptr);
-        if (SUCCEEDED(hr) && vt_out.vt == VT_UNKNOWN && vt_out.punkVal) {
-            IWbemClassObject* out_obj = nullptr;
-            hr = vt_out.punkVal->QueryInterface(IID_IWbemClassObject, reinterpret_cast<void**>(&out_obj));
-            if (SUCCEEDED(hr) && out_obj) {
-                VARIANT vt_rc;
-                VariantInit(&vt_rc);
-                if (SUCCEEDED(out_obj->Get(L"rwReturnCode", 0, &vt_rc, nullptr, nullptr))) {
-                    ExtractUInt32(vt_rc, res.bios_return_code);
-                    VariantClear(&vt_rc);
-                }
+    if (SUCCEEDED(hr)) {
+        if (!out_params) {
+            hr = E_UNEXPECTED;
+        } else {
+            VARIANT vt_out;
+            VariantInit(&vt_out);
+            hr = out_params->Get(L"OutData", 0, &vt_out, nullptr, nullptr);
+            if (SUCCEEDED(hr)) {
+                if (vt_out.vt == VT_UNKNOWN && vt_out.punkVal) {
+                    IWbemClassObject* out_obj = nullptr;
+                    hr = vt_out.punkVal->QueryInterface(IID_IWbemClassObject, reinterpret_cast<void**>(&out_obj));
+                    if (SUCCEEDED(hr) && out_obj) {
+                        VARIANT vt_rc;
+                        VariantInit(&vt_rc);
+                        if (SUCCEEDED(out_obj->Get(L"rwReturnCode", 0, &vt_rc, nullptr, nullptr))) {
+                            ExtractUInt32(vt_rc, res.bios_return_code);
+                            VariantClear(&vt_rc);
+                        }
 
-                if (out_size > 0) {
-                    VARIANT vt_data;
-                    VariantInit(&vt_data);
-                    if (SUCCEEDED(out_obj->Get(L"Data", 0, &vt_data, nullptr, nullptr))) {
-                        ExtractByteArray(vt_data, res.data);
-                        VariantClear(&vt_data);
+                        if (out_size > 0) {
+                            VARIANT vt_data;
+                            VariantInit(&vt_data);
+                            if (SUCCEEDED(out_obj->Get(L"Data", 0, &vt_data, nullptr, nullptr))) {
+                                ExtractByteArray(vt_data, res.data);
+                                VariantClear(&vt_data);
+                            }
+                        }
+                        SafeRelease(out_obj);
                     }
+                } else {
+                    hr = E_UNEXPECTED;
                 }
-                SafeRelease(out_obj);
             }
+            VariantClear(&vt_out);
         }
-        VariantClear(&vt_out);
         res.hresult = hr;
     }
 
@@ -845,9 +936,6 @@ WmiBiosResult HpWmiBios::Execute(
             << L" (" << BiosReturnCodeName(res.bios_return_code) << L")";
         res.error_message = oss.str();
     }
-
-    SysFreeString(bstr_method);
-    SysFreeString(bstr_path);
 
     SafeRelease(out_params);
     SafeRelease(data_in);

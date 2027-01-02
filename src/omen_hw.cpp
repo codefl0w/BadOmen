@@ -381,12 +381,26 @@ FanTable ParseFanTable(const std::vector<uint8_t>& buf) {
         }
         if (all_zero) break;
 
-        FanTableRow row{};
-        row.fan_levels.assign(buf.begin() + pos, buf.begin() + pos + num_fans);
-        row.acoustic_db = buf[pos + num_fans];
-        table.rows.push_back(std::move(row));
+        bool fans_zero = true;
+        for (size_t i = 0; i < num_fans; ++i) {
+            if (buf[pos + i] != 0) {
+                fans_zero = false;
+                break;
+            }
+        }
+        if (!fans_zero) {
+            FanTableRow row{};
+            row.fan_levels.assign(buf.begin() + static_cast<ptrdiff_t>(pos),
+                                  buf.begin() + static_cast<ptrdiff_t>(pos + num_fans));
+            row.acoustic_db = buf[pos + num_fans];
+            table.rows.push_back(std::move(row));
+        }
         pos += tuple_len;
     }
+    std::stable_sort(table.rows.begin(), table.rows.end(),
+                     [](const FanTableRow& a, const FanTableRow& b) {
+                         return a.fan_levels[0] < b.fan_levels[0];
+                     });
     return table;
 }
 
@@ -451,11 +465,16 @@ std::vector<FanRole> DecodeFanRoles(
     if (buf.size() < 4) return roles;
 
     // Bytes 0..3 hold 4-bit nibbles for fan types (up to 7 fans, matching PerformanceControlHelper::GetFanType).
+    // Preserve fixed slot indices for sparse desktop headers and trim only trailing Unsupported slots.
+    roles.reserve(7);
     for (size_t i = 0; i < 4; ++i) {
         uint8_t lo = buf[i] & 0x0Fu;
         uint8_t hi = (buf[i] >> 4) & 0x0Fu;
-        if (lo != 0) roles.push_back(static_cast<FanRole>(lo));
-        if (i < 3 && hi != 0) roles.push_back(static_cast<FanRole>(hi));
+        roles.push_back(static_cast<FanRole>(lo));
+        if (i < 3) roles.push_back(static_cast<FanRole>(hi));
+    }
+    while (!roles.empty() && roles.back() == FanRole::Unsupported) {
+        roles.pop_back();
     }
     uint16_t mask = 0;
     if (buf.size() >= 10) {
@@ -467,8 +486,17 @@ std::vector<FanRole> DecodeFanRoles(
 }
 
 void SanitizeBiosPowerLimits(BiosPowerLimits& p, uint16_t max_psu_watts, bool two_byte_supported) {
-    uint16_t cap_pl1 = (max_psu_watts >= 100) ? std::min<uint16_t>(200, static_cast<uint16_t>(max_psu_watts - 30)) : 160;
-    uint16_t cap_pl2 = (max_psu_watts >= 100) ? std::min<uint16_t>(240, max_psu_watts) : 200;
+    uint16_t cap_pl1 = 160;
+    uint16_t cap_pl2 = 200;
+    if (max_psu_watts >= 100) {
+        cap_pl1 = std::min<uint16_t>(200, static_cast<uint16_t>(max_psu_watts - 30));
+        cap_pl2 = std::min<uint16_t>(240, max_psu_watts);
+    } else if (max_psu_watts > 0) {
+        // Under-100W USB-C PD adapters (e.g. 65W/90W): cap tightly instead of widening to 160W/200W.
+        cap_pl1 = std::max<uint16_t>(
+            25, (max_psu_watts > 30) ? static_cast<uint16_t>(max_psu_watts - 30) : static_cast<uint16_t>(25));
+        cap_pl2 = std::max<uint16_t>(35, std::max<uint16_t>(cap_pl1, max_psu_watts));
+    }
     uint16_t cap_pl4 = two_byte_supported ? 300 : 254;
 
     p.pl1_watts = std::clamp<uint16_t>(p.pl1_watts, 15, cap_pl1);
@@ -696,6 +724,10 @@ bool CheckCleanCreekSafety(
         out_reason = L"Plug in AC power before running CleanCreek reverse-fan cleaning.";
         return false;
     }
+    if (cpu_temp_c < 0 && ir_temp_c < 0) {
+        out_reason = L"CPU and chassis thermal sensors are unavailable (refusing blind reverse-fan spin).";
+        return false;
+    }
     if (cpu_temp_c >= 75) {
         out_reason = L"CPU temperature (" + std::to_wstring(cpu_temp_c) +
                      L"\u00B0C) is too warm (must be < 75\u00B0C).";
@@ -799,23 +831,27 @@ void OmenHardware::ProbeCapabilities(
         }
     }
 
-    // 2. GPU Switcher (modern via SystemDesignData[7], or legacy via 0x01/0x52)
-    if (GetSupportedGpuModes(out.gpu_support_mask, out.gpu_switcher_legacy, err)) {
+    // 2. GPU Switcher (reuse SystemDesignData[7] to avoid duplicate 0x20008/0x28 call; legacy 0x01/0x52 fallback)
+    if (out.design.valid && out.design.gpu_support_mask != 0) {
+        out.gpu_support_mask = out.design.gpu_support_mask;
+        out.gpu_switcher_legacy = false;
+        out.gpu_switcher_supported = true;
+    } else if (GetSupportedGpuModes(out.gpu_support_mask, out.gpu_switcher_legacy, err)) {
         out.gpu_switcher_supported = (out.gpu_support_mask != 0);
     }
 
     // 3. Fans (count, roles, table, max fan, desktop per-fan)
     bool ocp = false, otp = false;
-    if (GetFanCountAndProtection(out.fan_count, ocp, otp, err) && out.fan_count == 0) {
-        out.fan_count = 0;
-    }
+    GetFanCountAndProtection(out.fan_count, ocp, otp, err);
     GetFanRoles(out.fan_roles, out.clean_creek_supported, err, &out.clean_creek_fan_mask);
     if (!out.clean_creek_supported) {
         IsLegacyCleanCreekSupported(out.legacy_clean_creek_supported, err);
     }
     if (GetFanTable(out.fan_table, err) && out.fan_table.valid()) {
         if (out.fan_count == 0) out.fan_count = out.fan_table.num_fans;
-        out.sw_fan_control_supported = true;
+        if (!out.design.valid && !out.is_desktop) {
+            out.sw_fan_control_supported = true;
+        }
     }
     out.desktop_sw_fan_supported =
         out.is_desktop && !out.design.dt_bios_fan_control && !out.fan_roles.empty();
@@ -1052,15 +1088,22 @@ bool OmenHardware::GetFanSpeeds(
     }
     if (expected_fan_count > 0) {
         size_t n = std::min<size_t>(expected_fan_count, res.data.size());
+        out_rpms.reserve(n);
         for (size_t i = 0; i < n; ++i) {
             out_rpms.push_back(static_cast<uint32_t>(res.data[i]) * 100u);
         }
         return true;
     }
-    // Fallback when fan count is unknown: HP returns 100-RPM speeds terminated by 0.
-    for (uint8_t b : res.data) {
-        if (b == 0) break;
-        out_rpms.push_back(static_cast<uint32_t>(b) * 100u);
+    // Fallback when fan count is unknown: scan up to 6 slots and trim trailing zeros
+    // so a stopped fan 0 (0 RPM idle) does not hide spinning fan 1+.
+    size_t scan = std::min<size_t>(res.data.size(), 6);
+    size_t last_nz = 0;
+    for (size_t i = 0; i < scan; ++i) {
+        if (res.data[i] != 0) last_nz = i + 1;
+    }
+    out_rpms.reserve(last_nz);
+    for (size_t i = 0; i < last_nz; ++i) {
+        out_rpms.push_back(static_cast<uint32_t>(res.data[i]) * 100u);
     }
     return true;
 }
@@ -1136,13 +1179,43 @@ bool OmenHardware::SetFanPercent(uint8_t percent, const FanTable& table, std::ws
     return SetFanLevels(levels, err);
 }
 
+bool OmenHardware::SetFanPercent(
+    uint8_t percent,
+    const FanTable& table,
+    ThermalProfile profile,
+    ThermalPolicyVersion ver,
+    std::wstring& err) {
+    if (!table.valid()) {
+        err = L"BIOS fan table unavailable on this device.";
+        return false;
+    }
+    std::wstring handoff_err;
+    EnterSoftwareFanControl(profile, ver, handoff_err);
+    std::vector<uint8_t> levels = FanLevelsForPercent(table, percent);
+    return SetFanLevels(levels, err);
+}
+
 bool OmenHardware::SetFanAuto(ThermalProfile profile, ThermalPolicyVersion ver, std::wstring& err) {
     std::wstring max_err;
     SetMaxFan(false, max_err);
     // Reset manual fan speed to 0 and hand control back to BIOS thermal policy.
+    // If SetThermalProfile fails, retry once and restore a safe non-zero fallback so fans
+    // can never remain stranded at 0 RPM.
     std::wstring rst_err;
-    SetFanLevels({0, 0}, rst_err);
-    return SetThermalProfile(profile, ver, true, err);
+    bool cleared_levels = SetFanLevels({0, 0}, rst_err);
+    if (!SetThermalProfile(profile, ver, true, err)) {
+        std::wstring retry_err;
+        if (SetThermalProfile(profile, ver, true, retry_err)) {
+            err.clear();
+            return true;
+        }
+        if (cleared_levels) {
+            std::wstring fb_err;
+            SetFanLevels({30, 30}, fb_err);
+        }
+        return false;
+    }
+    return true;
 }
 
 bool OmenHardware::GetDesktopFanLevels(std::vector<uint8_t>& out_levels, std::wstring& err) {
@@ -1243,7 +1316,7 @@ bool OmenHardware::SetCpuPowerLimits(
     bool use_two_byte,
     std::wstring& err,
     bool is_intel) {
-    if (use_two_byte || pl1_watts > 254 || pl2_watts > 254) {
+    if (use_two_byte) {
         std::vector<uint8_t> payload = EncodePowerLimits2Byte(pl1_watts, pl2_watts);
         WmiBiosResult res = bios_.Execute(
             wmi_cmd::kGamingControl, wmi_cmd::kTypeSetPowerLimitExt, payload, 4);
@@ -1254,7 +1327,9 @@ bool OmenHardware::SetCpuPowerLimits(
         return true;
     }
     std::vector<uint8_t> payload = EncodePowerLimits1Byte(
-        static_cast<uint8_t>(pl1_watts), static_cast<uint8_t>(pl2_watts), is_intel);
+        static_cast<uint8_t>(std::min<uint16_t>(pl1_watts, 254)),
+        static_cast<uint8_t>(std::min<uint16_t>(pl2_watts, 254)),
+        is_intel);
     WmiBiosResult res = bios_.Execute(
         wmi_cmd::kGamingControl, wmi_cmd::kTypeSetPowerLimit, payload, 4);
     if (!res.ok()) {
@@ -1277,7 +1352,7 @@ bool OmenHardware::SetConcurrentTdp(uint8_t tpp_watts, std::wstring& err) {
 }
 
 bool OmenHardware::SetCpuPl4(uint16_t pl4_watts, bool use_two_byte, std::wstring& err) {
-    if (use_two_byte || pl4_watts > 254) {
+    if (use_two_byte) {
         std::vector<uint8_t> payload = EncodePl42Byte(pl4_watts);
         WmiBiosResult res = bios_.Execute(
             wmi_cmd::kGamingControl, wmi_cmd::kTypeSetPowerLimitExt, payload, 4);
@@ -1287,7 +1362,8 @@ bool OmenHardware::SetCpuPl4(uint16_t pl4_watts, bool use_two_byte, std::wstring
         }
         return true;
     }
-    std::vector<uint8_t> payload = EncodePl41Byte(static_cast<uint8_t>(pl4_watts));
+    std::vector<uint8_t> payload = EncodePl41Byte(
+        static_cast<uint8_t>(std::min<uint16_t>(pl4_watts, 254)));
     WmiBiosResult res = bios_.Execute(
         wmi_cmd::kGamingControl, wmi_cmd::kTypeSetPowerLimit, payload, 4);
     if (!res.ok()) {
@@ -1385,9 +1461,12 @@ bool OmenHardware::SetGpuPower(const GpuPowerState& state, std::wstring& err) {
     return true;
 }
 
-BiosSensors OmenHardware::GetBiosSensors() {
+BiosSensors OmenHardware::GetBiosSensors(uint8_t sensor_mask) {
     BiosSensors s{};
+    // sensor_mask == 0 means older BIOS without SystemDesignData[10]; probe all 5 sensors.
+    const uint8_t mask = (sensor_mask == 0) ? 0x1Fu : sensor_mask;
     auto read_sensor = [&](uint8_t id) -> int {
+        if ((mask & (1u << id)) == 0) return -1;
         std::vector<uint8_t> in = {id, 0, 0, 0};
         WmiBiosResult res = bios_.Execute(
             wmi_cmd::kGamingControl, wmi_cmd::kTypeGetBiosSensor, in, 4);
@@ -1407,20 +1486,51 @@ BiosSensors OmenHardware::GetBiosSensors() {
     return s;
 }
 
-PowerDiagnostics OmenHardware::GetPowerDiagnostics() {
-    PowerDiagnostics p{};
-
-    // Smart AC Adapter status & wattage (0x01 / 0x0F -> bytes[0..3])
+bool OmenHardware::GetAdapterStatus(AdapterStatusInfo& out_info, std::wstring& err) {
+    out_info = AdapterStatusInfo{};
     WmiBiosResult adp = bios_.Execute(
         wmi_cmd::kBiosConfigRead, wmi_cmd::kTypeAdapterStatus, {}, 4);
-    if (adp.ok() && adp.data.size() >= 4) {
-        AdapterStatusInfo ai = DecodeAdapterStatus(adp.data);
-        if (ai.valid && (ai.adapter_watts > 0 || ai.status != SmartAdapterStatus::NotSupported)) {
-            p.has_adapter = (ai.adapter_watts > 0);
-            p.adapter_watts = ai.adapter_watts;
-            p.adapter_status = ai.status;
-            p.low_wattage_adapter = ai.low_wattage;
-        }
+    if (!adp.ok()) {
+        err = adp.error_message;
+        return false;
+    }
+    if (adp.data.size() < 4) {
+        err = L"BIOS returned truncated adapter status payload.";
+        return false;
+    }
+    out_info = DecodeAdapterStatus(adp.data);
+    return out_info.valid;
+}
+
+bool OmenHardware::GetThermalThrottling(bool& out_throttling, std::wstring& err) {
+    out_throttling = false;
+    std::vector<uint8_t> thr_in = {0, 4, 0, 0};
+    WmiBiosResult thr = bios_.Execute(
+        wmi_cmd::kGamingControl, wmi_cmd::kTypeGetThrottling, thr_in, 128);
+    if (!thr.ok()) {
+        err = thr.error_message;
+        return false;
+    }
+    if (thr.data.size() < 3) {
+        err = L"BIOS returned truncated thermal throttling payload.";
+        return false;
+    }
+    out_throttling = DecodeThermalThrottling(thr.data);
+    return true;
+}
+
+PowerDiagnostics OmenHardware::GetPowerDiagnostics() {
+    PowerDiagnostics p{};
+    std::wstring err;
+
+    // Smart AC Adapter status & wattage (0x01 / 0x0F -> bytes[0..3])
+    AdapterStatusInfo ai{};
+    if (GetAdapterStatus(ai, err) &&
+        (ai.adapter_watts > 0 || ai.status != SmartAdapterStatus::NotSupported)) {
+        p.has_adapter = (ai.adapter_watts > 0);
+        p.adapter_watts = ai.adapter_watts;
+        p.adapter_status = ai.status;
+        p.low_wattage_adapter = ai.low_wattage;
     }
 
     // USB Type-C scenario (0x2000B / 0x01)
@@ -1443,18 +1553,15 @@ PowerDiagnostics OmenHardware::GetPowerDiagnostics() {
 
     // OCP/OTP protection flags (0x20008 / 0x10)
     uint8_t fans = 0;
-    std::wstring err;
     if (GetFanCountAndProtection(fans, p.ocp_active, p.otp_active, err)) {
         p.has_protection = true;
     }
 
     // Thermal throttling flag (0x20008 / 0x35, in={0, 4, 0, 0} -> data[2] == 1)
-    std::vector<uint8_t> thr_in = {0, 4, 0, 0};
-    WmiBiosResult thr = bios_.Execute(
-        wmi_cmd::kGamingControl, wmi_cmd::kTypeGetThrottling, thr_in, 128);
-    if (thr.ok() && thr.data.size() >= 3) {
+    bool thr = false;
+    if (GetThermalThrottling(thr, err)) {
         p.has_throttling = true;
-        p.thermal_throttling = DecodeThermalThrottling(thr.data);
+        p.thermal_throttling = thr;
     }
 
     return p;
